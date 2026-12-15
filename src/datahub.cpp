@@ -1,0 +1,323 @@
+#include "datahub.h"
+
+#include "http.h"
+#include "util.h"
+
+#include <algorithm>
+#include <ctime>
+
+namespace {
+
+// The external address service answers with a bare IP; reject anything else.
+std::wstring ParseIp(const std::string& body) {
+    std::string s;
+    for (char c : body)
+        if ((unsigned char)c > ' ') s += c;
+    if (s.empty() || s.size() > 45) return {};
+    for (char c : s) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' || c == ':';
+        if (!ok) return {};
+    }
+    return Utf8ToWide(s);
+}
+
+}  // namespace
+
+DataHub::~DataHub() { Stop(); }
+
+void DataHub::Start(HWND notify, const HubSettings& settings) {
+    Stop();
+    s_ = settings;
+    notify_ = notify;
+    stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    refresh_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    {
+        std::lock_guard lock(mutex_);
+        sys_ = SysData();
+        sys_.cpuName = s_.cpuName;
+        procs_ = ProcData();
+        net_ = NetData();
+        wanIp_.clear();
+        events_ = EventsData();
+        events_.message = s_.calendarUrl.empty() ? L"Set [events] url in the config" : L"Loading...";
+    }
+    if (s_.demo) {
+        FillDemo();
+        return;
+    }
+    if (s_.needSystem || s_.needProcesses || s_.needNetwork) sampler_ = std::thread([this] { SamplerThread(); });
+    if (s_.needEvents || s_.needNetwork) fetcher_ = std::thread([this] { FetchThread(); });
+}
+
+// Fixed, plausible values for every widget; nothing is read from the machine
+// and nothing is requested from the network.
+void DataHub::FillDemo() {
+    std::lock_guard lock(mutex_);
+    const double MB = 1024.0 * 1024.0;
+
+    sys_ = SysData();
+    sys_.cpuName = s_.cpuName;
+    sys_.cpu = 23.4;
+    sys_.gpu = 41.0;
+    sys_.ram = 62.8;
+    sys_.self = 0.1;
+    sys_.selfMemory = (uint64_t)(19.5 * MB);
+    const double used[] = {48.3, 86.1, 21.7, 64.0, 9.5, 73.2};
+    const wchar_t* names[] = {L"System", L"Games", L"Data", L"Media", L"Backup", L"Archive"};
+    for (size_t i = 0; i < s_.drives.size(); ++i) sys_.disks.push_back({names[i % 6], s_.drives[i], used[i % 6], true});
+    sys_.valid = true;
+
+    procs_ = ProcData();
+    procs_.cpu = {{L"chrome", 6.2}, {L"Code", 3.1}, {L"dwm", 1.4}, {L"System", 0.9}, {L"explorer", 0.4}};
+    procs_.ram = {{L"chrome", 2400 * MB}, {L"Code", 1300 * MB}, {L"Spotify", 512 * MB}, {L"Discord", 388 * MB},
+                  {L"explorer", 164 * MB}};
+    procs_.gpu = {{L"dwm", 18.5}, {L"chrome", 12.2}, {L"Code", 4.0}};
+    procs_.valid = true;
+
+    net_ = NetData();
+    uint32_t seed = 12345;
+    auto random = [&seed] {
+        seed = seed * 1664525u + 1013904223u;
+        return (float)(seed >> 8) / (float)(1u << 24);
+    };
+    for (int i = 0; i < s_.netHistory; ++i) {
+        const float burst = (i % 17 > 11) ? 0.5f + 0.5f * random() : 0.0f;
+        net_.inHist.push_back((0.06f + 0.10f * random() + burst) * 3.4f * (float)MB);
+        net_.outHist.push_back((0.05f + 0.25f * random() + ((i % 23 > 19) ? 0.6f : 0.0f)) * 260.0f * 1024.0f);
+    }
+    net_.inRate = 3.2 * MB;
+    net_.outRate = 184.0 * 1024.0;
+    net_.lanIp = L"192.168.1.24";
+    net_.connectivity = 2;
+    net_.valid = true;
+    wanIp_ = L"203.0.113.7";  // documentation address range
+
+    struct Slot {
+        const wchar_t* title;
+        int hour, minute, minutes;
+    };
+    const Slot days[3][4] = {
+        {{L"Team standup", 10, 0, 30}, {L"Design review", 11, 30, 60}, {L"Lunch with Sam", 13, 0, 60},
+         {L"Sprint planning", 15, 30, 90}},
+        {{L"Team standup", 10, 0, 30}, {L"1:1 with manager", 11, 0, 30}, {L"Release checklist", 14, 0, 45},
+         {L"Gym", 18, 30, 90}},
+        {{L"Team standup", 10, 0, 30}, {L"Customer call", 12, 0, 45}, {L"Code review", 15, 0, 60},
+         {L"Dinner with friends", 19, 30, 120}},
+    };
+    const int64_t now = (int64_t)_time64(nullptr);
+    const int64_t midnight = LocalMidnight(LocalTm(now));
+    events_ = EventsData();
+    events_.loaded = true;
+    events_.title = L"team@example.com";
+    for (int day = 0; day < 3; ++day) {
+        for (const Slot& slot : days[day]) {
+            Occurrence o;
+            o.title = slot.title;
+            o.start = midnight + day * 86400 + slot.hour * 3600 + slot.minute * 60;
+            o.end = o.start + slot.minutes * 60;
+            if (day == 0) events_.today.push_back(o);
+            if (o.end > now && (int)events_.items.size() < s_.eventCount) events_.items.push_back(o);
+        }
+    }
+}
+
+void DataHub::Stop() {
+    if (stop_) SetEvent(stop_);
+    if (sampler_.joinable()) sampler_.join();
+    if (fetcher_.joinable()) fetcher_.join();
+    if (stop_) CloseHandle(stop_);
+    if (refresh_) CloseHandle(refresh_);
+    stop_ = refresh_ = nullptr;
+}
+
+void DataHub::RefreshNow() {
+    if (refresh_) SetEvent(refresh_);
+}
+
+void DataHub::Notify(DataKind kind) {
+    if (notify_) PostMessageW(notify_, WM_APP_DATA, (WPARAM)kind, 0);
+}
+
+SysData DataHub::Sys() {
+    std::lock_guard lock(mutex_);
+    return sys_;
+}
+
+ProcData DataHub::Procs() {
+    std::lock_guard lock(mutex_);
+    return procs_;
+}
+
+NetData DataHub::Net() {
+    std::lock_guard lock(mutex_);
+    NetData copy = net_;
+    copy.wanIp = wanIp_;
+    return copy;
+}
+
+EventsData DataHub::Events() {
+    std::lock_guard lock(mutex_);
+    return events_;
+}
+
+void DataHub::SamplerThread() {
+    SysMon mon;
+    NetMon net;
+    NetData netData;
+
+    // Prime the delta-based counters, then take the first real sample a second later.
+    double cpu = 0, self = 0;
+    mon.SampleCpu(cpu, self);
+    {
+        ProcData scratch;
+        mon.SampleProcesses(s_.topProcesses, scratch);
+    }
+    if (s_.needNetwork) {
+        net.Sample(netData, (size_t)s_.netHistory);
+        net.RefreshAddress(netData);
+        netData.inHist.clear();
+        netData.outHist.clear();
+    }
+
+    const uint64_t start = GetTickCount64();
+    uint64_t nextSystem = start + 1000, nextProcesses = start + 1000, nextNetwork = start + 1000;
+    uint64_t lastGpu = 0;
+    int systemTick = 0, networkTick = 0;
+
+    auto collectGpu = [&](uint64_t now) {
+        if (now - lastGpu < 900) return;
+        mon.CollectGpu();
+        lastGpu = now;
+    };
+
+    for (;;) {
+        uint64_t now = GetTickCount64();
+
+        if (s_.needSystem && now >= nextSystem) {
+            SysData d;
+            d.cpuName = s_.cpuName;
+            mon.SampleCpu(d.cpu, d.self);
+            d.ram = SysMon::RamPercent();
+            d.selfMemory = SysMon::SelfMemory();
+            collectGpu(now);
+            d.gpu = mon.GpuTotal();
+            // Disk usage changes slowly: refresh it on every other tick.
+            if (systemTick++ % 2 == 0) {
+                for (const std::wstring& drive : s_.drives) {
+                    const auto label = s_.labels.find(drive);
+                    d.disks.push_back(SysMon::QueryDisk(drive, label == s_.labels.end() ? L"" : label->second));
+                }
+            }
+            d.valid = true;
+            {
+                std::lock_guard lock(mutex_);
+                if (d.disks.empty()) d.disks = sys_.disks;
+                sys_ = std::move(d);
+            }
+            Notify(kDataSystem);
+            nextSystem = now + (uint64_t)s_.systemIntervalMs;
+        }
+
+        if (s_.needProcesses && now >= nextProcesses) {
+            collectGpu(now);
+            ProcData d;
+            mon.SampleProcesses(s_.topProcesses, d);
+            {
+                std::lock_guard lock(mutex_);
+                procs_ = std::move(d);
+            }
+            Notify(kDataProcesses);
+            nextProcesses = now + (uint64_t)s_.processIntervalMs;
+        }
+
+        if (s_.needNetwork && now >= nextNetwork) {
+            net.Sample(netData, (size_t)s_.netHistory);
+            if (++networkTick % 5 == 0) net.RefreshAddress(netData);
+            {
+                std::lock_guard lock(mutex_);
+                net_ = netData;
+            }
+            Notify(kDataNetwork);
+            nextNetwork = now + (uint64_t)s_.networkIntervalMs;
+        }
+
+        uint64_t next = UINT64_MAX;
+        if (s_.needSystem) next = std::min(next, nextSystem);
+        if (s_.needProcesses) next = std::min(next, nextProcesses);
+        if (s_.needNetwork) next = std::min(next, nextNetwork);
+        now = GetTickCount64();
+        const DWORD wait = next == UINT64_MAX ? INFINITE : (DWORD)(next > now ? next - now : 0);
+        if (WaitForSingleObject(stop_, wait) == WAIT_OBJECT_0) break;
+    }
+}
+
+void DataHub::FetchThread() {
+    const bool wantEvents = s_.needEvents && !s_.calendarUrl.empty();
+    const bool wantWan = s_.needNetwork && !s_.wanUrl.empty();
+
+    ICalFeed feed;
+    bool haveFeed = false;
+    uint64_t nextCalendar = 0, nextWan = 0, nextList = 0;
+    const HANDLE handles[2] = {stop_, refresh_};
+
+    for (;;) {
+        uint64_t now = GetTickCount64();
+
+        if (wantEvents && now >= nextCalendar) {
+            const HttpResult r = HttpGet(s_.calendarUrl);
+            if (r.ok && feed.Parse(r.body)) {
+                haveFeed = true;
+                nextCalendar = GetTickCount64() + (uint64_t)s_.calendarRefreshS * 1000;
+                Log(L"calendar: %zu bytes, %zu events", r.body.size(), feed.EventCount());
+            } else {
+                Log(L"calendar: fetch failed: %s", r.ok ? L"not an iCalendar feed" : r.error.c_str());
+                nextCalendar = GetTickCount64() + 60 * 1000;
+                if (!haveFeed) {
+                    {
+                        std::lock_guard lock(mutex_);
+                        events_.message = L"Calendar unavailable";
+                    }
+                    Notify(kDataEvents);
+                }
+            }
+            nextList = 0;
+            now = GetTickCount64();
+        }
+
+        // Rebuild the visible list every minute so finished events drop off.
+        if (wantEvents && haveFeed && now >= nextList) {
+            const int64_t unixNow = (int64_t)_time64(nullptr);
+            EventsData d;
+            d.loaded = true;
+            d.title = feed.Title().empty() ? L"Calendar" : feed.Title();
+            d.items = feed.Upcoming(unixNow, (size_t)std::max(1, s_.eventCount));
+            d.today = feed.Upcoming(LocalMidnight(LocalTm(unixNow)), 200, 1);
+            {
+                std::lock_guard lock(mutex_);
+                events_ = std::move(d);
+            }
+            Notify(kDataEvents);
+            nextList = GetTickCount64() + (uint64_t)(60 - unixNow % 60) * 1000 + 500;
+        }
+
+        if (wantWan && now >= nextWan) {
+            const HttpResult r = HttpGet(s_.wanUrl, 8000);
+            const std::wstring ip = r.ok ? ParseIp(r.body) : std::wstring();
+            {
+                std::lock_guard lock(mutex_);
+                wanIp_ = ip;
+            }
+            Notify(kDataNetwork);
+            nextWan = GetTickCount64() + (uint64_t)(ip.empty() ? 60 : std::max(30, s_.wanRefreshS)) * 1000;
+        }
+
+        uint64_t next = UINT64_MAX;
+        if (wantEvents) next = std::min(next, haveFeed ? std::min(nextCalendar, nextList) : nextCalendar);
+        if (wantWan) next = std::min(next, nextWan);
+        now = GetTickCount64();
+        const DWORD wait = next == UINT64_MAX ? INFINITE : (DWORD)(next > now ? next - now : 0);
+        const DWORD signaled = WaitForMultipleObjects(2, handles, FALSE, wait);
+        if (signaled == WAIT_OBJECT_0) break;
+        if (signaled == WAIT_OBJECT_0 + 1) nextCalendar = nextWan = 0;
+    }
+}

@@ -1,0 +1,750 @@
+#include "app.h"
+
+#include "http.h"
+#include "util.h"
+#include "widgets/widgets.h"
+
+#include <shellscalingapi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+
+namespace {
+
+const wchar_t kMainClass[] = L"RainydashMain";
+const wchar_t kSentinelClass[] = L"RainydashSentinel";
+const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t kRunValue[] = L"rainydash";
+
+const UINT WM_APP_TRAY = WM_APP + 1;
+const UINT WM_APP_DEVICE_LOST = WM_APP + 2;
+
+const UINT_PTR kTimerMinute = 1, kTimerDesktop = 2, kTimerDevice = 3, kTimerDisplay = 4, kTimerForeground = 5;
+
+enum Command { kCmdRefresh = 100, kCmdReload, kCmdOpenConfig, kCmdLock, kCmdAutostart, kCmdExit };
+
+App* g_app = nullptr;
+UINT g_taskbarCreated = 0;
+
+const char kDefaultConfig[] = R"ini(; rainydash configuration.
+;
+; UTF-8 text. Lines starting with ';' are comments.
+; Apply changes with "Reload configuration" in the menu (right-click a widget
+; or the tray icon).
+;
+; Every widget has these settings:
+;   enabled  1 = show, 0 = hide
+;   monitor  monitor number as in the device name \\.\DISPLAYn (usually the
+;            number shown in Settings > Display); 0 = the primary monitor
+;   x, y     position in logical pixels (DIPs) from the monitor's top-left
+;            corner; rewritten automatically after you drag the widget
+;   scale    widget scale
+; Colors are r,g,b or r,g,b,a (0-255).
+; The default positions are laid out for a 1280x720 logical-pixel area.
+
+[general]
+; 1 = widgets cannot be dragged
+lock = 0
+; Folder with extra .ttf/.otf fonts that are used without installing them
+; (default: "fonts" next to this file)
+fonts_dir =
+; How widgets are drawn: software = on the CPU (less memory and load for
+; infrequent updates), gpu = on the graphics card. Takes effect after a restart.
+renderer = software
+
+[theme]
+; Accent color: labels, bar fill, panel corners
+accent = 255,176,87
+; Main text color
+text = 255,255,255
+; Panel background and border
+panel = 9,6,20,158
+border = 255,255,255,33
+; Bar and value color once a reading is above its threshold
+warn = 255,107,94
+; Text color on top of the accent color
+ink = 18,10,30
+; Label font (its condensed faces are used) and the monospaced font for numbers
+font = Bahnschrift
+font_mono = Cascadia Mono
+
+[clock]
+enabled = 1
+monitor = 0
+x = 380
+y = 24
+scale = 1.0
+; strftime-like format: %A %a %B %b %d %e %H %I %M %S %p %Y %y %m
+time_format = %H:%M
+date_format = %Y-%m-%d
+; Day ruler with today's calendar events
+ruler = 1
+
+[calendar]
+enabled = 1
+monitor = 0
+x = 32
+y = 32
+scale = 1.0
+; monday or sunday
+week_start = monday
+
+[processes]
+enabled = 1
+monitor = 0
+x = 32
+y = 266
+scale = 1.0
+; Rows in the CPU and MEM lists, and in the GPU list
+count = 5
+gpu_count = 3
+interval_ms = 5000
+
+[system]
+enabled = 1
+monitor = 0
+x = 960
+y = 32
+scale = 1.0
+interval_ms = 1500
+; CPU name; empty = detect automatically
+cpu_name =
+; auto = all fixed drives, or a list: C:, D:, E:
+drives = auto
+; Your own drive names instead of the volume label: label_<letter> = text
+;label_c = System
+; Percentage from which a bar turns to the warning color
+warn_percent = 80
+; Show how much CPU and memory rainydash itself uses
+show_self = 1
+
+[network]
+enabled = 1
+monitor = 0
+x = 960
+y = 448
+scale = 1.0
+interval_ms = 2500
+; Service that returns your public IP address as plain text.
+; Leave empty to make no such request.
+wan_url = https://checkip.amazonaws.com/
+wan_interval_s = 300
+
+[events]
+enabled = 1
+monitor = 0
+x = 380
+y = 280
+scale = 1.0
+; Address of a calendar in iCal format. For Google Calendar: Settings > your
+; calendar > "Secret address in iCal format". Treat it like a password.
+url =
+; Number of events to show
+items = 8
+; How often to download the calendar, in seconds
+refresh_s = 600
+time_format = %H:%M
+; What a click on the widget opens
+open_url = https://calendar.google.com/calendar/r
+)ini";
+
+struct MonitorInfo {
+    RECT rect{};
+    UINT dpi = 96;
+    int number = 0;
+    bool primary = false;
+};
+
+std::vector<MonitorInfo> EnumMonitors() {
+    std::vector<MonitorInfo> monitors;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR handle, HDC, LPRECT, LPARAM param) -> BOOL {
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(handle, &mi)) return TRUE;
+            MonitorInfo info;
+            info.rect = mi.rcMonitor;
+            info.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            UINT dpiX = 96, dpiY = 96;
+            if (SUCCEEDED(GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))) info.dpi = dpiX;
+            // "\\.\DISPLAY2" -> 2
+            const std::wstring device = mi.szDevice;
+            size_t digits = device.size();
+            while (digits > 0 && iswdigit(device[digits - 1])) --digits;
+            info.number = _wtoi(device.c_str() + digits);
+            reinterpret_cast<std::vector<MonitorInfo>*>(param)->push_back(info);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&monitors));
+    return monitors;
+}
+
+// The top-level window that hosts the desktop icons.
+HWND FindDesktopHost() {
+    const HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) return progman;
+    HWND worker = nullptr;
+    while ((worker = FindWindowExW(nullptr, worker, L"WorkerW", nullptr)) != nullptr) {
+        if (FindWindowExW(worker, nullptr, L"SHELLDLL_DefView", nullptr)) return worker;
+    }
+    return progman;
+}
+
+// Small generated tray icon: three meter bars on a rounded gradient tile.
+HICON MakeAppIcon(int size) {
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = size;
+    bi.bV5Height = -size;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    void* bits = nullptr;
+    const HDC screen = GetDC(nullptr);
+    const HBITMAP color = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    if (!color || !bits) return LoadIconW(nullptr, IDI_APPLICATION);
+
+    auto* pixels = static_cast<uint32_t*>(bits);
+    const float radius = 0.24f;
+    const float barTop[3] = {0.48f, 0.26f, 0.60f};
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            const float u = (x + 0.5f) / size, v = (y + 0.5f) / size;
+            // Rounded-square mask.
+            const float cx = std::clamp(u, radius, 1 - radius), cy = std::clamp(v, radius, 1 - radius);
+            const bool inside = (u - cx) * (u - cx) + (v - cy) * (v - cy) <= radius * radius;
+            uint32_t pixel = 0;
+            if (inside) {
+                int r = (int)(190 + (255 - 190) * v), g = (int)(40 + (150 - 40) * v), b = (int)(120 + (40 - 120) * v);
+                for (int i = 0; i < 3; ++i) {
+                    const float left = 0.22f + i * 0.21f;
+                    if (u >= left && u <= left + 0.14f && v >= barTop[i] && v <= 0.78f) r = g = b = 255;
+                }
+                pixel = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            }
+            pixels[y * size + x] = pixel;
+        }
+    }
+
+    const HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
+    ICONINFO info{};
+    info.fIcon = TRUE;
+    info.hbmColor = color;
+    info.hbmMask = mask;
+    const HICON icon = CreateIconIndirect(&info);
+    DeleteObject(color);
+    DeleteObject(mask);
+    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+bool AutostartEnabled() {
+    DWORD size = 0;
+    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, nullptr, &size) == ERROR_SUCCESS;
+}
+
+void SetAutostart(bool enable) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+    if (enable) {
+        const std::wstring command = L"\"" + ExePath() + L"\"";
+        RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()),
+                       (DWORD)((command.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(key, kRunValue);
+    }
+    RegCloseKey(key);
+}
+
+// Interface strings follow the Windows display language: Russian or English.
+const wchar_t* Tr(const wchar_t* english, const wchar_t* russian) {
+    static const bool isRussian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+    return isRussian ? russian : english;
+}
+
+LRESULT CALLBACK SentinelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_WINDOWPOSCHANGING) {
+        auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+        if (!(pos->flags & SWP_NOZORDER)) pos->hwndInsertAfter = HWND_BOTTOM;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (g_app) g_app->OnForegroundChanged();
+}
+
+}  // namespace
+
+// --- placement ---------------------------------------------------------------
+
+POINT App::PlacementToPixels(int monitor, float xDip, float yDip) const {
+    const std::vector<MonitorInfo> monitors = EnumMonitors();
+    const MonitorInfo* target = nullptr;
+    for (const MonitorInfo& m : monitors)
+        if (monitor > 0 && m.number == monitor) target = &m;
+    if (!target) {
+        for (const MonitorInfo& m : monitors)
+            if (m.primary) target = &m;
+    }
+    if (!target) return POINT{(LONG)std::lround(xDip), (LONG)std::lround(yDip)};
+    const double k = target->dpi / 96.0;
+    return POINT{target->rect.left + (LONG)std::lround(xDip * k), target->rect.top + (LONG)std::lround(yDip * k)};
+}
+
+void App::PixelsToPlacement(HWND hwnd, int& monitor, float& xDip, float& yDip) const {
+    RECT rc{};
+    GetWindowRect(hwnd, &rc);
+    const HMONITOR handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(handle, &mi);
+    UINT dpiX = 96, dpiY = 96;
+    GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
+
+    const std::wstring device = mi.szDevice;
+    size_t digits = device.size();
+    while (digits > 0 && iswdigit(device[digits - 1])) --digits;
+    monitor = _wtoi(device.c_str() + digits);
+    xDip = (float)((rc.left - mi.rcMonitor.left) * 96.0 / dpiX);
+    yDip = (float)((rc.top - mi.rcMonitor.top) * 96.0 / dpiX);
+}
+
+// --- configuration -----------------------------------------------------------
+
+std::wstring App::FontsDir() const {
+    const std::wstring dir = cfg_.Str(L"general", L"fonts_dir");
+    return dir.empty() ? DirOf(cfg_.Path()) + L"\\fonts" : dir;
+}
+
+HubSettings App::BuildSettings() const {
+    HubSettings s;
+    s.needSystem = cfg_.Bool(L"system", L"enabled", true);
+    s.needProcesses = cfg_.Bool(L"processes", L"enabled", true);
+    s.needNetwork = cfg_.Bool(L"network", L"enabled", true);
+    s.needEvents = cfg_.Bool(L"events", L"enabled", true);
+
+    s.systemIntervalMs = std::clamp(cfg_.Int(L"system", L"interval_ms", 1500), 250, 600000);
+    s.processIntervalMs = std::clamp(cfg_.Int(L"processes", L"interval_ms", 5000), 500, 600000);
+    s.networkIntervalMs = std::clamp(cfg_.Int(L"network", L"interval_ms", 2500), 250, 600000);
+    s.topProcesses = std::clamp(cfg_.Int(L"processes", L"count", 5), 1, 20);
+
+    s.cpuName = cfg_.Str(L"system", L"cpu_name");
+    if (s.cpuName.empty()) s.cpuName = SysMon::CpuName();
+
+    const std::wstring drives = cfg_.Str(L"system", L"drives", L"auto");
+    if (ToLower(drives) == L"auto") {
+        s.drives = SysMon::FixedDrives();
+    } else {
+        for (const std::wstring& part : Split(drives, L',')) {
+            if (!iswalpha(part[0])) continue;
+            s.drives.push_back(std::wstring(1, (wchar_t)towupper(part[0])) + L":");
+        }
+    }
+    for (const std::wstring& drive : s.drives) {
+        const std::wstring label = cfg_.Str(L"system", std::wstring(L"label_") + (wchar_t)towlower(drive[0]));
+        if (!label.empty()) s.labels[drive] = label;
+    }
+
+    s.calendarUrl = cfg_.Str(L"events", L"url");
+    s.calendarRefreshS = std::clamp(cfg_.Int(L"events", L"refresh_s", 600), 60, 86400);
+    s.eventCount = std::clamp(cfg_.Int(L"events", L"items", 8), 1, 30);
+
+    s.wanUrl = cfg_.Str(L"network", L"wan_url");
+    s.wanRefreshS = std::clamp(cfg_.Int(L"network", L"wan_interval_s", 300), 30, 86400);
+
+    if (demo_) {
+        s.demo = true;
+        s.cpuName = L"AMD Ryzen 7 5800X";
+        s.drives = {L"C:", L"D:", L"E:"};
+        s.labels.clear();
+    }
+    return s;
+}
+
+void App::Start() {
+    locked_ = cfg_.Bool(L"general", L"lock", false);
+    settings_ = BuildSettings();
+    kit_.Load(cfg_, gfx_);
+    hub_.Start(main_, settings_);
+
+    using Factory = std::unique_ptr<Widget> (*)(App&);
+    const std::pair<const wchar_t*, Factory> factories[] = {
+        {L"clock", MakeClockWidget},         {L"calendar", MakeCalendarWidget}, {L"processes", MakeProcessesWidget},
+        {L"system", MakeSystemWidget},       {L"network", MakeNetworkWidget},   {L"events", MakeEventsWidget},
+    };
+    for (const auto& [section, make] : factories) {
+        if (!cfg_.Bool(section, L"enabled", true)) continue;
+        std::unique_ptr<Widget> widget = make(*this);
+        if (widget->Create()) widgets_.push_back(std::move(widget));
+    }
+}
+
+void App::Reload() {
+    widgets_.clear();
+    hub_.Stop();
+    cfg_.Load(cfg_.Path());
+    gfx_.LoadFonts(FontsDir());
+    Start();
+}
+
+// --- devices -----------------------------------------------------------------
+
+void App::NotifyDeviceLost() {
+    if (deviceLostPending_) return;
+    deviceLostPending_ = true;
+    PostMessageW(main_, WM_APP_DEVICE_LOST, 0, 0);
+}
+
+void App::RecreateDevices() {
+    deviceLostPending_ = false;
+    for (auto& widget : widgets_) widget->DiscardTarget();
+    if (!gfx_.CreateDevices()) {
+        SetTimer(main_, kTimerDevice, 2000, nullptr);
+        return;
+    }
+    KillTimer(main_, kTimerDevice);
+    for (auto& widget : widgets_) widget->Invalidate();
+}
+
+// --- desktop integration -----------------------------------------------------
+
+void App::CheckDesktopState() {
+    // Normally widgets sit at the very bottom of the z-order, right above the
+    // desktop. "Show desktop" (Win+D) lifts the desktop window above everything
+    // that is not topmost, so while it is active the widgets become topmost.
+    // The sentinel is a hidden window pinned to the bottom: if the desktop
+    // window is above it, the desktop has been raised.
+    SetWindowPos(sentinel_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    const HWND desktop = FindDesktopHost();
+    bool raised = false;
+    if (desktop && IsWindowVisible(desktop)) {
+        for (HWND w = GetWindow(desktop, GW_HWNDNEXT); w; w = GetWindow(w, GW_HWNDNEXT)) {
+            if (w == sentinel_) {
+                raised = true;
+                break;
+            }
+        }
+    }
+    if (raised == desktopRaised_) return;
+    desktopRaised_ = raised;
+    Log(L"desktop: %s", raised ? L"raised (show desktop)" : L"normal");
+    for (auto& widget : widgets_) widget->SetRaised(raised);
+    if (raised) {
+        SetTimer(main_, kTimerDesktop, 400, nullptr);
+    } else {
+        KillTimer(main_, kTimerDesktop);
+    }
+}
+
+void App::OnForegroundChanged() {
+    // The shell may still be reordering windows when the event arrives:
+    // check now and a few more times shortly after.
+    CheckDesktopState();
+    foregroundRechecks_ = 4;
+    SetTimer(main_, kTimerForeground, 80, nullptr);
+}
+
+void App::AddTrayIcon() {
+    tray_ = NOTIFYICONDATAW{};
+    tray_.cbSize = sizeof(tray_);
+    tray_.hWnd = main_;
+    tray_.uID = 1;
+    tray_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    tray_.uCallbackMessage = WM_APP_TRAY;
+    tray_.hIcon = icon_;
+    wcscpy_s(tray_.szTip, L"rainydash");
+    Shell_NotifyIconW(NIM_ADD, &tray_);
+}
+
+void App::ShowMenu(POINT pt) {
+    const HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, kCmdRefresh, Tr(L"Refresh data", L"Обновить данные"));
+    AppendMenuW(menu, MF_STRING, kCmdReload, Tr(L"Reload configuration", L"Перечитать конфигурацию"));
+    AppendMenuW(menu, MF_STRING, kCmdOpenConfig, Tr(L"Open configuration", L"Открыть конфигурацию"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (locked_ ? MF_CHECKED : 0), kCmdLock, Tr(L"Lock widgets", L"Закрепить виджеты"));
+    AppendMenuW(menu, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), kCmdAutostart,
+                Tr(L"Start with Windows", L"Запускать вместе с Windows"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCmdExit, Tr(L"Exit", L"Выход"));
+
+    SetForegroundWindow(main_);  // otherwise the menu does not close on an outside click
+    const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, main_, nullptr);
+    DestroyMenu(menu);
+    // Run the command after the caller's window procedure has returned:
+    // "reload" destroys the widget the menu may have been opened from.
+    if (cmd) PostMessageW(main_, WM_COMMAND, (WPARAM)cmd, 0);
+}
+
+void App::RequestExit() { PostMessageW(main_, WM_CLOSE, 0, 0); }
+
+void App::OnCommand(int id) {
+    switch (id) {
+    case kCmdRefresh:
+        hub_.RefreshNow();
+        for (auto& widget : widgets_) widget->Invalidate();
+        break;
+    case kCmdReload:
+        Reload();
+        break;
+    case kCmdOpenConfig:
+        ShellExecuteW(nullptr, L"open", cfg_.Path().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case kCmdLock:
+        locked_ = !locked_;
+        cfg_.SetMany(L"general", {{L"lock", locked_ ? L"1" : L"0"}});
+        break;
+    case kCmdAutostart:
+        SetAutostart(!AutostartEnabled());
+        break;
+    case kCmdExit:
+        PostQuitMessage(0);
+        break;
+    }
+}
+
+void App::ArmMinuteTimer() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    const UINT ms = (UINT)((60 - st.wSecond) * 1000 - st.wMilliseconds + 30);
+    SetTimer(main_, kTimerMinute, ms, nullptr);
+}
+
+LRESULT CALLBACK App::MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    return g_app ? g_app->HandleMessage(hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == g_taskbarCreated && g_taskbarCreated != 0) {
+        AddTrayIcon();  // Explorer restarted
+        return 0;
+    }
+    switch (msg) {
+    case WM_APP_DATA:
+        for (auto& widget : widgets_) widget->OnData((int)wp);
+        return 0;
+
+    case WM_APP_TRAY:
+        if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONUP) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ShowMenu(pt);
+        }
+        return 0;
+
+    case WM_APP_DEVICE_LOST:
+        RecreateDevices();
+        return 0;
+
+    case WM_COMMAND:
+        OnCommand(LOWORD(wp));
+        return 0;
+
+    case WM_TIMER:
+        switch (wp) {
+        case kTimerMinute:
+            ArmMinuteTimer();
+            for (auto& widget : widgets_) widget->OnMinute();
+            break;
+        case kTimerDesktop:
+            CheckDesktopState();
+            break;
+        case kTimerForeground:
+            CheckDesktopState();
+            if (--foregroundRechecks_ <= 0) KillTimer(hwnd, kTimerForeground);
+            break;
+        case kTimerDevice:
+            RecreateDevices();
+            break;
+        case kTimerDisplay:
+            KillTimer(hwnd, kTimerDisplay);
+            for (auto& widget : widgets_) widget->Reposition();
+            break;
+        }
+        return 0;
+
+    case WM_DISPLAYCHANGE:
+        SetTimer(hwnd, kTimerDisplay, 800, nullptr);  // let the new layout settle
+        return 0;
+
+    case WM_TIMECHANGE:
+        ArmMinuteTimer();
+        for (auto& widget : widgets_) widget->OnMinute();
+        return 0;
+
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMRESUMEAUTOMATIC) {
+            ArmMinuteTimer();
+            hub_.RefreshNow();
+            for (auto& widget : widgets_) widget->OnMinute();
+        }
+        return TRUE;
+
+    case WM_ENDSESSION:
+        if (wp) hub_.Stop();
+        return 0;
+
+    case WM_CLOSE:  // e.g. "taskkill /im rainydash.exe"
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// --- diagnostics -------------------------------------------------------------
+
+// Writes one sample of every data source to a text file and exits ("--dump <file>").
+int App::Dump(const std::wstring& path) {
+    const HubSettings s = BuildSettings();
+    std::wstring out;
+
+    SysMon mon;
+    NetMon net;
+    NetData nd;
+    ProcData pd;
+    double cpu = 0, self = 0;
+    mon.SampleCpu(cpu, self);
+    mon.SampleProcesses(s.topProcesses, pd);
+    net.Sample(nd, 200);
+    Sleep(1500);
+    mon.SampleCpu(cpu, self);
+    mon.CollectGpu();
+    mon.SampleProcesses(s.topProcesses, pd);
+    net.Sample(nd, 200);
+    net.RefreshAddress(nd);
+
+    out += Fmt(L"cpu name: %s\r\ncpu %.1f%%  self %.1f%%  gpu %.1f%%  ram %.1f%%\r\n", s.cpuName.c_str(), cpu, self,
+               mon.GpuTotal(), SysMon::RamPercent());
+    for (const std::wstring& drive : s.drives) {
+        const auto label = s.labels.find(drive);
+        const DiskInfo d = SysMon::QueryDisk(drive, label == s.labels.end() ? L"" : label->second);
+        out += Fmt(L"disk %s %s: %.1f%% ok=%d\r\n", d.name.c_str(), d.drive.c_str(), d.usedPercent, d.ok ? 1 : 0);
+    }
+    out += L"top cpu:\r\n";
+    for (const ProcEntry& p : pd.cpu) out += Fmt(L"  %s  %.1f%%\r\n", p.name.c_str(), p.value);
+    out += L"top ram:\r\n";
+    for (const ProcEntry& p : pd.ram) out += Fmt(L"  %s  %s\r\n", p.name.c_str(), FormatBytes(p.value).c_str());
+    out += L"top gpu:\r\n";
+    for (const ProcEntry& p : pd.gpu) out += Fmt(L"  %s  %.1f%%\r\n", p.name.c_str(), p.value);
+    out += Fmt(L"net: in %s/s  out %s/s  lan %s  connectivity %d\r\n", FormatBytes(nd.inRate).c_str(),
+               FormatBytes(nd.outRate).c_str(), nd.lanIp.c_str(), nd.connectivity);
+    out += NetMon::Describe();
+
+    if (s.calendarUrl.empty()) {
+        out += L"calendar: url is not set\r\n";
+    } else {
+        const HttpResult r = HttpGet(s.calendarUrl);
+        ICalFeed feed;
+        if (!r.ok) {
+            out += L"calendar: " + r.error + L"\r\n";
+        } else if (!feed.Parse(r.body)) {
+            out += L"calendar: not an iCalendar feed\r\n";
+        } else {
+            out += Fmt(L"calendar: \"%s\", %zu bytes, %zu events\r\n", feed.Title().c_str(), r.body.size(),
+                       feed.EventCount());
+            const std::wstring format = cfg_.Str(L"events", L"time_format", L"%H:%M %A %b %d");
+            for (const Occurrence& o : feed.Upcoming((int64_t)_time64(nullptr), 30)) {
+                out += Fmt(L"  %s%s | %s | %lld min\r\n", FormatTime(format, LocalTm(o.start)).c_str(),
+                           o.allDay ? L" (all day)" : L"", o.title.c_str(), (long long)((o.end - o.start) / 60));
+            }
+        }
+    }
+    return WriteFile8(path, WideToUtf8(out)) ? 0 : 1;
+}
+
+// --- entry -------------------------------------------------------------------
+
+int App::Run(HINSTANCE instance) {
+    instance_ = instance;
+    g_app = this;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    std::wstring configPath, dumpPath;
+    bool logToFile = false;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        for (int i = 1; i < argc; ++i) {
+            const std::wstring arg = argv[i];
+            if (arg == L"--config" && i + 1 < argc) configPath = argv[++i];
+            else if (arg == L"--dump" && i + 1 < argc) dumpPath = argv[++i];
+            else if (arg == L"--log") logToFile = true;
+            else if (arg == L"--demo") demo_ = true;
+        }
+        LocalFree(argv);
+    }
+
+    // A rainydash.ini next to the exe makes the install portable.
+    if (configPath.empty()) {
+        const std::wstring portable = ExeDir() + L"\\rainydash.ini";
+        configPath = FileExists(portable) ? portable : AppDataDir() + L"\\rainydash.ini";
+    }
+    if (!FileExists(configPath)) WriteFile8(configPath, kDefaultConfig);
+    if (logToFile) LogInit(DirOf(configPath) + L"\\rainydash.log");
+    cfg_.Load(configPath);
+    Log(L"config: %s", configPath.c_str());
+
+    if (!dumpPath.empty()) return Dump(dumpPath);
+
+    const HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\rainydash.single-instance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+
+    if (!gfx_.Init(FontsDir())) {
+        MessageBoxW(nullptr, Tr(L"Could not initialize Direct2D/DirectWrite.",
+                                L"Не удалось инициализировать Direct2D/DirectWrite."),
+                    L"rainydash", MB_ICONERROR);
+        return 1;
+    }
+
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.hInstance = instance;
+    wc.lpfnWndProc = MainProc;
+    wc.lpszClassName = kMainClass;
+    RegisterClassExW(&wc);
+    wc.lpfnWndProc = SentinelProc;
+    wc.lpszClassName = kSentinelClass;
+    RegisterClassExW(&wc);
+
+    const DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    main_ = CreateWindowExW(exStyle, kMainClass, L"rainydash", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+    sentinel_ = CreateWindowExW(exStyle, kSentinelClass, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+    if (!main_ || !sentinel_) return 1;
+
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    icon_ = MakeAppIcon(GetSystemMetrics(SM_CXSMICON));
+    AddTrayIcon();
+
+    gfx_.SetSoftware(ToLower(cfg_.Str(L"general", L"renderer", L"software")) != L"gpu");
+    if (!gfx_.CreateDevices()) SetTimer(main_, kTimerDevice, 2000, nullptr);
+    CheckDesktopState();
+    Start();
+
+    hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundChanged, 0, 0,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    ArmMinuteTimer();
+    Log(L"started: %zu widget(s), desktop %s", widgets_.size(), desktopRaised_ ? L"raised" : L"normal");
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (hook_) UnhookWinEvent(hook_);
+    widgets_.clear();
+    hub_.Stop();
+    Shell_NotifyIconW(NIM_DELETE, &tray_);
+    if (icon_) DestroyIcon(icon_);
+    gfx_.DiscardDevices();
+    if (mutex) CloseHandle(mutex);
+    g_app = nullptr;
+    return 0;
+}
