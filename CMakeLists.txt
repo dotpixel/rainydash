@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(rainydash VERSION 0.1.0 LANGUAGES CXX)
+project(rainydash VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,7 +8,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Static CRT: the exe has no dependency on the VC++ redistributable.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# Version resource (Explorer > Properties > Details), filled in from the project version.
+configure_file(src/version.rc.in ${CMAKE_CURRENT_BINARY_DIR}/version.rc @ONLY)
+
 add_executable(rainydash WIN32
+    ${CMAKE_CURRENT_BINARY_DIR}/version.rc
     src/main.cpp
     src/app.cpp
     src/config.cpp
@@ -32,7 +36,8 @@ target_include_directories(rainydash PRIVATE src)
 
 target_compile_definitions(rainydash PRIVATE
     UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS
-    _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A00000B)
+    _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A00000B
+    RAINYDASH_VERSION="${PROJECT_VERSION}")
 
 target_compile_options(rainydash PRIVATE /W4 /utf-8 /permissive- /EHsc /MP)
 

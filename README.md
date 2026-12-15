@@ -25,8 +25,8 @@ monitor, including fractional scaling such as 150%.
 
 ## Status
 
-This is an early version, developed and used on a single Windows 11 machine. Expect rough
-edges; bug reports are welcome.
+Version 1.0 is the first public release. So far it has been developed and used on a single
+Windows 11 machine, so expect some rough edges elsewhere; bug reports are welcome.
 
 ## Requirements
 
@@ -45,6 +45,8 @@ ctest --test-dir build -C Release
 ```
 
 The result is `build\Release\rainydash.exe`: a single file with no external DLLs.
+
+Prebuilt executables are attached to the [releases](../../releases).
 
 ## Run
 

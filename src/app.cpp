@@ -461,7 +461,7 @@ void App::AddTrayIcon() {
     tray_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     tray_.uCallbackMessage = WM_APP_TRAY;
     tray_.hIcon = icon_;
-    wcscpy_s(tray_.szTip, L"rainydash");
+    wcscpy_s(tray_.szTip, (L"rainydash " + Utf8ToWide(RAINYDASH_VERSION)).c_str());
     Shell_NotifyIconW(NIM_ADD, &tray_);
 }
 
@@ -690,7 +690,7 @@ int App::Run(HINSTANCE instance) {
     if (!FileExists(configPath)) WriteFile8(configPath, kDefaultConfig);
     if (logToFile) LogInit(DirOf(configPath) + L"\\rainydash.log");
     cfg_.Load(configPath);
-    Log(L"config: %s", configPath.c_str());
+    Log(L"rainydash %s, config: %s", Utf8ToWide(RAINYDASH_VERSION).c_str(), configPath.c_str());
 
     if (!dumpPath.empty()) return Dump(dumpPath);
 
