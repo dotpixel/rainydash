@@ -109,15 +109,29 @@ void DataHub::FillDemo() {
     events_ = EventsData();
     events_.loaded = true;
     events_.title = L"team@example.com";
+
+    // One event is always under way, whatever the time of day: it began on a
+    // half hour 30 to 60 minutes ago. It replaces the fixed slots it overlaps.
+    Occurrence running;
+    running.title = L"Focus time";
+    running.start = midnight + std::max<int64_t>(0, (now - midnight) / 1800 * 1800 - 1800);
+    running.end = running.start + 90 * 60;
+
+    std::vector<Occurrence> all{running};
     for (int day = 0; day < 3; ++day) {
         for (const Slot& slot : days[day]) {
             Occurrence o;
             o.title = slot.title;
             o.start = midnight + day * 86400 + slot.hour * 3600 + slot.minute * 60;
             o.end = o.start + slot.minutes * 60;
-            if (day == 0) events_.today.push_back(o);
-            if (o.end > now && (int)events_.items.size() < s_.eventCount) events_.items.push_back(o);
+            if (o.start < running.end && running.start < o.end) continue;
+            all.push_back(o);
         }
+    }
+    std::stable_sort(all.begin(), all.end(), [](const Occurrence& a, const Occurrence& b) { return a.start < b.start; });
+    for (const Occurrence& o : all) {
+        if (o.start < midnight + 86400) events_.today.push_back(o);
+        if (o.end > now && (int)events_.items.size() < s_.eventCount) events_.items.push_back(o);
     }
 }
 
