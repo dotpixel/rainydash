@@ -8,6 +8,8 @@
 namespace {
 
 const float kWidth = 520, kRow = 35, kDay = 26;
+// Extra height of a running event, for its progress line.
+const float kProgress = 21;
 
 // "30m", "1h", "1h 35m", "2d".
 std::wstring Duration(int64_t seconds) {
@@ -33,7 +35,7 @@ public:
     void OnData(int kind) override {
         if (kind == kDataEvents) Invalidate();
     }
-    // The countdown and the "now" marker depend on the current time.
+    // The countdown and the progress of a running event depend on the current time.
     void OnMinute() override { Invalidate(); }
 
 protected:
@@ -77,7 +79,9 @@ protected:
             const tm start = LocalTm(item.start);
             const int64_t dayStart = LocalMidnight(start);
             const bool newDay = dayStart != currentDay;
-            if (y + (newDay ? kDay : 0) + kRow > bottom) break;
+            const bool running = !item.allDay && item.start <= now && now < item.end;
+            const float rowHeight = running ? kRow + kProgress : kRow;
+            if (y + (newDay ? kDay : 0) + rowHeight > bottom) break;
 
             if (newDay) {
                 currentDay = dayStart;
@@ -92,11 +96,10 @@ protected:
                 y += kDay;
             }
 
-            const bool running = !item.allDay && item.start <= now && now < item.end;
             std::wstring tail = item.allDay ? std::wstring(L"all day") : Duration(item.end - item.start);
             bool tailAccent = false;
             if (running) {
-                tail = L"NOW";
+                tail = L"-" + Duration(item.end - now);
                 tailAccent = true;
             } else if (!item.allDay && item.start > now && !countdownShown) {
                 tail = Countdown(item.start - now);
@@ -108,8 +111,22 @@ protected:
             g.TextRow(item.title, title_, left + 64, y, kRow, running ? k.T().accent : k.T().text, HAlign::Left,
                       right - tailWidth - 12 - (left + 64));
             g.TextRow(tail, note_, right, y, kRow, tailAccent ? k.T().accent : k.Dim(0.5f), HAlign::Right);
-            g.HLine(left, right, y + kRow - 1, k.Dim(0.1f), 1, 3);
-            y += kRow;
+            if (running) {
+                // "21m ━━━━━────────── 1h 35m": elapsed time, progress, total duration. Same font and right
+                // edge as the tail above, so the two durations line up digit under digit.
+                const float lineTop = y + kRow - 3, lineHeight = 16;
+                const std::wstring elapsed = Duration(now - item.start), total = Duration(item.end - item.start);
+                const float x0 = left + 64 + g.TextWidth(elapsed, note_) + 10;
+                const float x1 = right - g.TextWidth(total, note_) - 10;
+                const float done = x0 + (x1 - x0) * float(now - item.start) / float(item.end - item.start);
+                const float barTop = lineTop + lineHeight / 2 - 2;
+                g.TextRow(elapsed, note_, left + 64, lineTop, lineHeight, k.Dim(0.5f));
+                g.FillRect(x0, barTop, x1 - x0, 4, k.Dim(0.12f));
+                g.FillRect(x0, barTop, done - x0, 4, k.T().accent);
+                g.TextRow(total, note_, right, lineTop, lineHeight, k.Dim(0.5f), HAlign::Right);
+            }
+            g.HLine(left, right, y + rowHeight - 1, k.Dim(0.1f), 1, 3);
+            y += rowHeight;
         }
     }
 
