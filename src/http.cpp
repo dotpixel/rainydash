@@ -75,7 +75,16 @@ static HttpResult Request(const std::wstring& url, unsigned timeoutMs, bool stat
     WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
     result.status = status;
-    if (statusOnly) return result;
+    if (statusOnly) {
+        wchar_t location[2048];
+        DWORD size = sizeof(location);
+        if (status >= 300 && status < 400 &&
+            WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, location, &size,
+                                WINHTTP_NO_HEADER_INDEX)) {
+            result.location.assign(location, size / sizeof(wchar_t));
+        }
+        return result;
+    }
 
     for (;;) {
         DWORD available = 0;
@@ -100,4 +109,6 @@ static HttpResult Request(const std::wstring& url, unsigned timeoutMs, bool stat
 
 HttpResult HttpGet(const std::wstring& url, unsigned timeoutMs) { return Request(url, timeoutMs, false); }
 
-unsigned HttpStatus(const std::wstring& url) { return Request(url, 2500, true).status; }
+HttpResult HttpProbe(const std::wstring& url, unsigned timeoutMs) { return Request(url, timeoutMs, true); }
+
+unsigned HttpStatus(const std::wstring& url) { return HttpProbe(url, 2500).status; }

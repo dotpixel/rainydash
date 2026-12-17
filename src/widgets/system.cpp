@@ -19,8 +19,13 @@ public:
     explicit SystemWidget(App& app) : Widget(app, L"system") {}
 
     void OnData(int kind) override {
-        if (kind != kDataSystem) return;
-        Update();
+        if (kind == kDataUpdate) {
+            update_ = app_.Hub().Update();
+        } else if (kind == kDataSystem) {
+            Update();
+        } else {
+            return;
+        }
         Invalidate();
     }
 
@@ -43,6 +48,7 @@ protected:
         }
         cpu_.fill(-1);
         gpu_.fill(-1);
+        update_ = app_.Hub().Update();
         Update();
     }
 
@@ -99,10 +105,35 @@ protected:
         if (showSelf_) {
             g.HLine(left, right, y + 1, k.Dim(0.14f));
             y += kFooterGap;
-            g.TextRow(L"RAINYDASH v" RAINYDASH_VERSION, footer_, left, y, kFooterHeight, k.Dim(0.5f));
             const std::wstring self = d.valid ? Fmt(L"%.1f%% · ", d.self) + FormatBytesShort((double)d.selfMemory)
                                               : std::wstring(L"--");
             g.TextRow(self, footerValue_, right, y, kFooterHeight, k.Dim(0.5f), HAlign::Right);
+
+            // "RAINYDASH v1.2.0 · LATEST", "... · CHECKING", "... → v1.3.0", "... → UPDATING".
+            // A release to move to is green; without an answer from GitHub there is no status.
+            std::wstring status;
+            bool newer = false;
+            if (app_.Updating()) {
+                status = L"UPDATING";
+                newer = true;
+            } else if (update_.state == UpdateInfo::kAvailable) {
+                status = update_.tag;
+                newer = true;
+            } else if (update_.state == UpdateInfo::kChecking) {
+                status = L"CHECKING";
+            } else if (update_.state == UpdateInfo::kLatest) {
+                status = L"LATEST";
+            }
+            std::wstring lead = L"RAINYDASH v" RAINYDASH_VERSION;
+            if (!status.empty()) lead += newer ? L" → " : L" · ";
+            // Next to the usage figures the name gives way before the status does.
+            const float room = right - left - g.TextWidth(self, footerValue_) - 6;
+            if (g.TextWidth(lead + status, footer_) > room) lead.erase(0, 10);
+            g.TextRow(lead, footer_, left, y, kFooterHeight, k.Dim(0.5f));
+            if (!status.empty()) {
+                const float statusLeft = left + g.TextWidth(lead + status, footer_) - g.TextWidth(status, footer_);
+                g.TextRow(status, footer_, statusLeft, y, kFooterHeight, newer ? k.T().success : k.Dim(0.5f));
+            }
         }
     }
 
@@ -133,6 +164,7 @@ private:
 
     TextStyle label_, small_, value_, footer_, footerValue_;
     SysData data_;
+    UpdateInfo update_;
     std::array<float, 30> cpu_, gpu_;
     std::vector<double> freeLimits_;
     bool showSelf_ = true, showHistory_ = true, showVram_ = true;

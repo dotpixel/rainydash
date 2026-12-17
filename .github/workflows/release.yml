@@ -1,7 +1,8 @@
 name: release
 
 # Pushing a tag like v1.2.3 builds, tests and publishes a GitHub release
-# with a zip of the executable.
+# with a zip of the executable, plus the bare executable and its SHA-256
+# for the in-app updater.
 on:
   push:
     tags: ['v*']
@@ -24,6 +25,15 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
 
+      # An executable older than its tag would offer the same update forever.
+      - name: Check that the tag matches the version
+        shell: pwsh
+        run: |
+          $built = (Get-Item build/Release/rainydash.exe).VersionInfo.ProductVersion
+          if ("v$built" -ne "${{ github.ref_name }}") {
+            throw "The tag is ${{ github.ref_name }} but CMakeLists.txt builds version $built"
+          }
+
       - name: Package
         shell: pwsh
         run: |
@@ -31,8 +41,12 @@ jobs:
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item build/Release/rainydash.exe, LICENSE, README.md, README.ru.md $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
+          # Installed copies download these two by name (src/update.h): never rename them.
+          Copy-Item build/Release/rainydash.exe rainydash.exe
+          $hash = (Get-FileHash rainydash.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path rainydash.exe.sha256 -Value "$hash  rainydash.exe" -Encoding ascii
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" "rainydash-${{ github.ref_name }}-win64.zip" --title "rainydash ${{ github.ref_name }}" --generate-notes --verify-tag
+        run: gh release create "${{ github.ref_name }}" "rainydash-${{ github.ref_name }}-win64.zip" rainydash.exe rainydash.exe.sha256 --title "rainydash ${{ github.ref_name }}" --generate-notes --verify-tag

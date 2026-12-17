@@ -78,6 +78,13 @@ the install portable.
   Network together every 2.5 seconds (range: 500–600000 ms). An `interval_ms` in any of
   those sections takes precedence. Remove old overrides to sync the widgets. The calendar
   and public IP refresh intervals are independent.
+- **Updates.** After the daily check the SYS footer shows `RAINYDASH v1.2.0 · LATEST`, or
+  `RAINYDASH v1.2.0 → v1.3.0` when a newer release exists. Until GitHub has answered, only
+  the version is shown. With a newer release the menu gains "Update to v1.3.0" and "What's new". Nothing is installed until you choose it.
+  The update downloads the new executable from the release, checks its SHA-256, puts it in
+  place of the running one and restarts rainydash. If that fails, for example in a folder
+  that isn't writable, the old executable stays and rainydash offers to open the release
+  page. `[general] update_check = 0` turns the daily check off.
 - **Theme.** `[theme]` sets colors and fonts. Orange (`accent`) marks the current event
   and date. Blue (`active`) indicates calendar loading or CPU/GPU activity at or above
   `[system] active_percent` (50% by default), including individual entries in Processes.
@@ -130,7 +137,11 @@ rainydash has no telemetry. It makes only these requests:
 - optional HTTP(S) GET checks of up to three health endpoints. Set `[network] service_1_name`
   and `service_1_url` (also `_2_`, `_3_`). Only 2xx is healthy; redirects aren't followed.
   `service_interval_s = 60` is the pause between rounds (30–86400 s). Clear URLs to disable
-  checks; none are configured by default.
+  checks; none are configured by default;
+- one request to `https://github.com/dotpixel/rainydash/releases/latest` a minute after start
+  and then once a day, to learn the tag of the latest release. It sends no version or
+  identifier and downloads no response body. Set `[general] update_check = 0` to turn it off.
+  Choosing "Update" in the menu downloads two files from that release.
 
 ## Performance
 
@@ -153,9 +164,10 @@ composition is done by the system either way.
 | `src/gfx.*` | D3D/D2D/DirectComposition devices, fonts, text, pixel snapping |
 | `src/datahub.*` | background threads: system sampling and network requests |
 | `src/sysmon.*` | CPU, memory, processes, GPU (PDH counters), disks, network |
+| `src/update.*` | update check, download, checksum and replacing the executable |
 | `src/ical.*` | iCalendar parsing and recurrence expansion |
 | `src/config.*` | INI configuration with in-place rewriting of single lines |
-| `tests/` | unit tests for the calendar parser, configuration writer and formatting |
+| `tests/` | unit tests for the calendar parser, configuration writer, formatting and release tags |
 
 ## License
 

@@ -13,7 +13,7 @@
 // Posted to the notify window when a snapshot changes; wParam is a DataKind.
 constexpr UINT WM_APP_DATA = WM_APP + 10;
 
-enum DataKind : int { kDataSystem = 1, kDataProcesses = 2, kDataNetwork = 3, kDataEvents = 4, kDataCalendar = 5 };
+enum DataKind : int { kDataSystem = 1, kDataProcesses = 2, kDataNetwork = 3, kDataEvents = 4, kDataCalendar = 5, kDataUpdate = 6 };
 
 struct EventsData {
     std::wstring title;
@@ -22,6 +22,18 @@ struct EventsData {
     std::wstring message;  // shown instead of the title while there is no data
     bool loaded = false;
     bool refreshFailed = false;  // a previously loaded feed can still be displayed
+};
+
+// What is known about newer releases.
+struct UpdateInfo {
+    enum State {
+        kUnknown,    // not asked yet, or GitHub has not answered
+        kChecking,   // a request is under way
+        kLatest,     // this build is the latest release
+        kAvailable,  // `tag` is newer
+    };
+    State state = kUnknown;
+    std::wstring tag;  // "v1.3.0", kept while the next check runs
 };
 
 struct HubSettings {
@@ -56,6 +68,9 @@ struct HubSettings {
     int serviceRefreshS = 60;
     std::wstring wanUrl;
     int wanRefreshS = 300;
+
+    // Ask GitHub once a day whether a newer release exists.
+    bool updateCheck = true;
 };
 
 // Background samplers publish snapshots. Widgets only read copies on the UI thread.
@@ -76,6 +91,9 @@ public:
     NetData Net();
     EventsData Events();
     CalendarLoad Calendar();
+    UpdateInfo Update();
+    // Tag of a release newer than this build ("v1.3.0"), empty if there is none.
+    std::wstring UpdateTag();
 
 private:
     void FillDemo();
@@ -99,4 +117,7 @@ private:
     NetworkDay today_;
     EventsData events_;
     CalendarLoad calendar_;
+    std::wstring updateTag_;
+    bool updateChecking_ = false, updateChecked_ = false;
+    uint64_t nextUpdateCheck_ = 0;  // tick count; survives a configuration reload
 };

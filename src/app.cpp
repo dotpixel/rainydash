@@ -1,6 +1,7 @@
 #include "app.h"
 
 #include "http.h"
+#include "update.h"
 #include "util.h"
 #include "widgets/widgets.h"
 
@@ -19,10 +20,23 @@ const wchar_t kRunValue[] = L"rainydash";
 
 const UINT WM_APP_TRAY = WM_APP + 1;
 const UINT WM_APP_DEVICE_LOST = WM_APP + 2;
+const UINT WM_APP_UPDATE = WM_APP + 3;  // lParam: std::wstring* with the download error, empty on success
 
-const UINT_PTR kTimerMinute = 1, kTimerDesktop = 2, kTimerDevice = 3, kTimerDisplay = 4, kTimerForeground = 5;
+const UINT_PTR kTimerMinute = 1, kTimerDesktop = 2, kTimerDevice = 3, kTimerDisplay = 4, kTimerForeground = 5,
+               kTimerLeftovers = 6;
 
-enum Command { kCmdRefresh = 100, kCmdReload, kCmdOpenConfig, kCmdLock, kCmdAutostart, kCmdExit };
+enum Command {
+    kCmdRefresh = 100,
+    kCmdReload,
+    kCmdOpenConfig,
+    kCmdLock,
+    kCmdAutostart,
+    kCmdExit,
+    kCmdUpdate,
+    kCmdReleaseNotes,
+};
+
+const wchar_t kInstanceMutex[] = L"Local\\rainydash.single-instance";
 
 App* g_app = nullptr;
 UINT g_taskbarCreated = 0;
@@ -55,6 +69,9 @@ renderer = software
 ; Shared sampling interval for System, Processes and Network (500-600000 ms).
 ; Set interval_ms in an individual widget section to override it.
 sampling_interval_ms = 2500
+; 1 = ask github.com once a day whether a newer release exists. A found
+; release is offered in the menu and installed only when you choose it.
+update_check = 1
 
 [theme]
 ; Accent color: labels, bar fill, panel corners
@@ -287,12 +304,6 @@ void SetAutostart(bool enable) {
     RegCloseKey(key);
 }
 
-// Interface strings follow the Windows display language: Russian or English.
-const wchar_t* Tr(const wchar_t* english, const wchar_t* russian) {
-    static const bool isRussian = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
-    return isRussian ? russian : english;
-}
-
 LRESULT CALLBACK SentinelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_WINDOWPOSCHANGING) {
         auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
@@ -389,6 +400,7 @@ HubSettings App::BuildSettings() const {
     s.calendarRefreshS = std::clamp(cfg_.Int(L"events", L"refresh_s", 600), 60, 86400);
     s.eventCount = std::clamp(cfg_.Int(L"events", L"items", 8), 1, 30);
 
+    s.updateCheck = cfg_.Bool(L"general", L"update_check", true);
     s.wanUrl = cfg_.Str(L"network", L"wan_url");
     s.wanRefreshS = std::clamp(cfg_.Int(L"network", L"wan_interval_s", 300), 30, 86400);
     s.pingTarget = ToLower(cfg_.Str(L"network", L"ping_target", L"gateway"));
@@ -433,6 +445,8 @@ void App::Reload() {
     cfg_.Load(cfg_.Path());
     gfx_.LoadFonts(FontsDir());
     Start();
+    SetTrayTip();  // update_check may have been turned off
+    Shell_NotifyIconW(NIM_MODIFY, &tray_);
 }
 
 // --- devices -----------------------------------------------------------------
@@ -500,21 +514,34 @@ void App::AddTrayIcon() {
     tray_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     tray_.uCallbackMessage = WM_APP_TRAY;
     tray_.hIcon = icon_;
-    wcscpy_s(tray_.szTip, (L"rainydash " + Utf8ToWide(RAINYDASH_VERSION)).c_str());
+    SetTrayTip();
     Shell_NotifyIconW(NIM_ADD, &tray_);
+}
+
+void App::SetTrayTip() {
+    std::wstring tip = L"rainydash " + Utf8ToWide(RAINYDASH_VERSION);
+    const std::wstring tag = hub_.UpdateTag();
+    if (!tag.empty()) tip += Fmt(L" · %s is available", tag.c_str());
+    wcscpy_s(tray_.szTip, tip.c_str());
 }
 
 void App::ShowMenu(POINT pt) {
     const HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, kCmdRefresh, Tr(L"Refresh data", L"Обновить данные"));
-    AppendMenuW(menu, MF_STRING, kCmdReload, Tr(L"Reload configuration", L"Перечитать конфигурацию"));
-    AppendMenuW(menu, MF_STRING, kCmdOpenConfig, Tr(L"Open configuration", L"Открыть конфигурацию"));
+    const std::wstring tag = hub_.UpdateTag();
+    if (!tag.empty()) {
+        const std::wstring update = updating_ ? L"Updating…" : Fmt(L"Update to %s", tag.c_str());
+        AppendMenuW(menu, MF_STRING | (updating_ ? MF_GRAYED : 0), kCmdUpdate, update.c_str());
+        AppendMenuW(menu, MF_STRING, kCmdReleaseNotes, L"What's new");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(menu, MF_STRING, kCmdRefresh, L"Refresh data");
+    AppendMenuW(menu, MF_STRING, kCmdReload, L"Reload configuration");
+    AppendMenuW(menu, MF_STRING, kCmdOpenConfig, L"Open configuration");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (locked_ ? MF_CHECKED : 0), kCmdLock, Tr(L"Lock widgets", L"Закрепить виджеты"));
-    AppendMenuW(menu, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), kCmdAutostart,
-                Tr(L"Start with Windows", L"Запускать вместе с Windows"));
+    AppendMenuW(menu, MF_STRING | (locked_ ? MF_CHECKED : 0), kCmdLock, L"Lock widgets");
+    AppendMenuW(menu, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), kCmdAutostart, L"Start with Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCmdExit, Tr(L"Exit", L"Выход"));
+    AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
 
     SetForegroundWindow(main_);  // otherwise the menu does not close on an outside click
     const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, main_, nullptr);
@@ -548,7 +575,60 @@ void App::OnCommand(int id) {
     case kCmdExit:
         PostQuitMessage(0);
         break;
+    case kCmdUpdate:
+        BeginUpdate();
+        break;
+    case kCmdReleaseNotes:
+        if (const std::wstring tag = hub_.UpdateTag(); !tag.empty()) {
+            const std::wstring url = std::wstring(kReleasesUrl) + L"/tag/" + tag;
+            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        break;
     }
+}
+
+// --- update ------------------------------------------------------------------
+
+void App::BeginUpdate() {
+    const std::wstring tag = hub_.UpdateTag();
+    if (tag.empty() || updating_) return;
+    updating_ = true;
+    for (auto& widget : widgets_) widget->OnData(kDataUpdate);
+    updater_ = std::thread([window = main_, tag] {
+        auto* error = new std::wstring(DownloadUpdate(tag));
+        if (!PostMessageW(window, WM_APP_UPDATE, 0, reinterpret_cast<LPARAM>(error))) delete error;
+    });
+}
+
+void App::FinishUpdate(std::wstring error) {
+    if (updater_.joinable()) updater_.join();
+    if (error.empty() && !SwapInUpdate()) error = L"cannot replace " + ExePath();
+    if (error.empty()) {
+        // The new instance exits at once if the single-instance mutex still exists.
+        if (instanceMutex_) CloseHandle(instanceMutex_);
+        instanceMutex_ = nullptr;
+        std::wstring commandLine = GetCommandLineW();
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(ExePath().c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
+                           &process)) {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+            Log(L"update: installed, restarting");
+            PostQuitMessage(0);
+            return;
+        }
+        error = Fmt(L"cannot start the new version (error %lu)", GetLastError());
+        RollBackUpdate();
+        instanceMutex_ = CreateMutexW(nullptr, TRUE, kInstanceMutex);
+    }
+
+    Log(L"update: %s", error.c_str());
+    updating_ = false;
+    for (auto& widget : widgets_) widget->OnData(kDataUpdate);
+    const std::wstring text = Fmt(
+        L"The update could not be installed:\n%s\n\nOpen the release page to download it manually?", error.c_str());
+    if (MessageBoxW(nullptr, text.c_str(), L"rainydash", MB_ICONWARNING | MB_YESNO) == IDYES) OnCommand(kCmdReleaseNotes);
 }
 
 void App::ArmMinuteTimer() {
@@ -569,8 +649,18 @@ LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (msg) {
     case WM_APP_DATA:
+        if (wp == kDataUpdate) {
+            SetTrayTip();
+            Shell_NotifyIconW(NIM_MODIFY, &tray_);
+        }
         for (auto& widget : widgets_) widget->OnData((int)wp);
         return 0;
+
+    case WM_APP_UPDATE: {
+        const std::unique_ptr<std::wstring> error(reinterpret_cast<std::wstring*>(lp));
+        FinishUpdate(*error);
+        return 0;
+    }
 
     case WM_APP_TRAY:
         if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONUP) {
@@ -607,6 +697,10 @@ LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kTimerDisplay:
             KillTimer(hwnd, kTimerDisplay);
             for (auto& widget : widgets_) widget->Reposition();
+            break;
+        case kTimerLeftovers:
+            KillTimer(hwnd, kTimerLeftovers);
+            RemoveUpdateLeftovers();
             break;
         }
         return 0;
@@ -742,13 +836,11 @@ int App::Run(HINSTANCE instance) {
 
     if (!dumpPath.empty()) return Dump(dumpPath);
 
-    const HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\rainydash.single-instance");
+    instanceMutex_ = CreateMutexW(nullptr, TRUE, kInstanceMutex);
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
     if (!gfx_.Init(FontsDir())) {
-        MessageBoxW(nullptr, Tr(L"Could not initialize Direct2D/DirectWrite.",
-                                L"Не удалось инициализировать Direct2D/DirectWrite."),
-                    L"rainydash", MB_ICONERROR);
+        MessageBoxW(nullptr, L"Could not initialize Direct2D/DirectWrite.", L"rainydash", MB_ICONERROR);
         return 1;
     }
 
@@ -774,6 +866,8 @@ int App::Run(HINSTANCE instance) {
     if (!gfx_.CreateDevices()) SetTimer(main_, kTimerDevice, 2000, nullptr);
     CheckDesktopState();
     Start();
+    // After an update the previous instance may still be exiting and holding its file.
+    if (!RemoveUpdateLeftovers()) SetTimer(main_, kTimerLeftovers, 10000, nullptr);
 
     hook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundChanged, 0, 0,
                             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -792,7 +886,9 @@ int App::Run(HINSTANCE instance) {
     Shell_NotifyIconW(NIM_DELETE, &tray_);
     if (icon_) DestroyIcon(icon_);
     gfx_.DiscardDevices();
-    if (mutex) CloseHandle(mutex);
+    if (instanceMutex_) CloseHandle(instanceMutex_);
+    // An unfinished download ends on its own; the next instance can already start.
+    if (updater_.joinable()) updater_.join();
     g_app = nullptr;
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "config.h"
 #include "ical.h"
 #include "netquality.h"
+#include "update.h"
 #include "util.h"
 
 #include <cstdio>
@@ -310,6 +311,33 @@ void TestIsoWeek() {
     CHECK(IsoWeek(DateTm(2023, 1, 1)) == 52);   // Sunday: last week of 2022
 }
 
+void TestUpdate() {
+    std::array<int, 3> v{};
+    CHECK(ParseVersion(L"1.2.3", v) && v == (std::array<int, 3>{1, 2, 3}));
+    CHECK(ParseVersion(L"10.0.12345", v) && v[2] == 12345);
+    CHECK(!ParseVersion(L"1.2", v) && !ParseVersion(L"1.2.3.4", v) && !ParseVersion(L"1.2.x", v));
+    CHECK(!ParseVersion(L"1..3", v) && !ParseVersion(L"1.2.3 ", v) && !ParseVersion(L"1.2.123456", v));
+
+    const std::wstring tags = std::wstring(kReleasesUrl) + L"/tag/";
+    CHECK(ReleaseTag(tags + L"v1.3.0") == L"v1.3.0");
+    CHECK(ReleaseTag(tags + L"1.3.0").empty() && ReleaseTag(tags + L"v1.3.0-rc1").empty());
+    CHECK(ReleaseTag(tags + L"v1.3.0/../../x").empty() && ReleaseTag(tags).empty());
+    CHECK(ReleaseTag(L"https://example.com/dotpixel/rainydash/releases/tag/v1.3.0").empty());
+    CHECK(ReleaseTag(std::wstring(kReleasesUrl)).empty() && ReleaseTag(L"").empty());
+
+    CHECK(IsNewerRelease(L"v1.3.0", L"1.2.0") && IsNewerRelease(L"v1.2.1", L"1.2.0"));
+    CHECK(IsNewerRelease(L"v1.10.0", L"1.9.9") && IsNewerRelease(L"v2.0.0", L"1.9.9"));
+    CHECK(!IsNewerRelease(L"v1.2.0", L"1.2.0") && !IsNewerRelease(L"v1.1.9", L"1.2.0"));
+    CHECK(!IsNewerRelease(L"1.3.0", L"1.2.0") && !IsNewerRelease(L"", L"1.2.0") && !IsNewerRelease(L"v1.3.0", L"dev"));
+
+    const std::string digest = "fd167b4ce823d01238c3dee4548e52c76ed864aede33e8ae802ac533e101dcaa";
+    CHECK(ParseSha256(digest + "  rainydash.exe\r\n") == digest && ParseSha256(digest) == digest);
+    CHECK(ParseSha256("FD167B4CE823D01238C3DEE4548E52C76ED864AEDE33E8AE802AC533E101DCAA\n") == digest);
+    CHECK(ParseSha256(digest.substr(1)).empty() && ParseSha256(digest + "0").empty());
+    CHECK(ParseSha256("<!DOCTYPE html>").empty() && ParseSha256("").empty());
+    CHECK(ParseSha256("g" + digest.substr(1)).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -326,6 +354,7 @@ int main() {
     TestFormatting();
     TestNetworkQuality();
     TestIsoWeek();
+    TestUpdate();
     printf(g_failures ? "%d check(s) FAILED\n" : "all tests passed\n", g_failures);
     return g_failures ? 1 : 0;
 }

@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 class App {
@@ -28,6 +29,8 @@ public:
     bool DesktopRaised() const { return desktopRaised_; }
     // Dragging is disabled.
     bool Locked() const { return locked_; }
+    // A newer release is being downloaded after "Update to ..." in the menu.
+    bool Updating() const { return updating_; }
 
     // Config placement (monitor number + DIP offset from its top-left corner)
     // <-> physical virtual-screen pixels.
@@ -52,6 +55,9 @@ private:
     void RecreateDevices();
     void ArmMinuteTimer();
     void AddTrayIcon();
+    void SetTrayTip();
+    void BeginUpdate();
+    void FinishUpdate(std::wstring error);
     int Dump(const std::wstring& path);
 
     HINSTANCE instance_ = nullptr;
@@ -60,6 +66,8 @@ private:
     HWINEVENTHOOK hook_ = nullptr;
     HICON icon_ = nullptr;
     NOTIFYICONDATAW tray_{};
+    HANDLE instanceMutex_ = nullptr;
+    std::thread updater_;  // downloads a release; the result arrives as WM_APP_UPDATE
 
     Config cfg_;
     Gfx gfx_;
@@ -72,5 +80,6 @@ private:
     bool locked_ = false;
     bool deviceLostPending_ = false;
     bool demo_ = false;  // --demo: made-up data instead of the real machine
+    bool updating_ = false;
     int foregroundRechecks_ = 0;
 };

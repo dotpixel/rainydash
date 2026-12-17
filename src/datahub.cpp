@@ -1,6 +1,7 @@
 #include "datahub.h"
 
 #include "http.h"
+#include "update.h"
 #include "util.h"
 
 #include <algorithm>
@@ -42,13 +43,19 @@ void DataHub::Start(HWND notify, const HubSettings& settings) {
         events_ = EventsData();
         calendar_ = {};
         events_.message = s_.calendarUrl.empty() ? L"Set [events] url in the config" : L"Loading...";
+        if (s_.demo || !s_.updateCheck) {
+            updateTag_.clear();
+            updateChecked_ = false;
+        }
     }
     if (s_.demo) {
         FillDemo();
         return;
     }
+    // The first check waits a minute so that it does not compete with logon.
+    if (s_.updateCheck && !nextUpdateCheck_) nextUpdateCheck_ = GetTickCount64() + 60 * 1000;
     if (s_.needSystem || s_.needProcesses || s_.needNetwork) sampler_ = std::thread([this] { SamplerThread(); });
-    if ((s_.needEvents && !s_.calendarUrl.empty()) || (s_.needNetwork && !s_.wanUrl.empty())) {
+    if ((s_.needEvents && !s_.calendarUrl.empty()) || (s_.needNetwork && !s_.wanUrl.empty()) || s_.updateCheck) {
         refresh_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         fetcher_ = std::thread([this] { FetchThread(); });
     }
@@ -201,6 +208,22 @@ EventsData DataHub::Events() {
 CalendarLoad DataHub::Calendar() {
     std::lock_guard lock(mutex_);
     return calendar_;
+}
+
+UpdateInfo DataHub::Update() {
+    std::lock_guard lock(mutex_);
+    UpdateInfo info{UpdateInfo::kUnknown, updateTag_};
+    if (updateChecking_) {
+        info.state = UpdateInfo::kChecking;
+    } else if (updateChecked_) {
+        info.state = updateTag_.empty() ? UpdateInfo::kLatest : UpdateInfo::kAvailable;
+    }
+    return info;
+}
+
+std::wstring DataHub::UpdateTag() {
+    std::lock_guard lock(mutex_);
+    return updateTag_;
 }
 
 void DataHub::SamplerThread() {
@@ -392,9 +415,31 @@ void DataHub::FetchThread() {
             nextWan = GetTickCount64() + (uint64_t)(ip.empty() ? 60 : std::max(30, s_.wanRefreshS)) * 1000;
         }
 
+        // Once a day; an hour after a failed request. "Refresh data" does not repeat it.
+        if (s_.updateCheck && now >= nextUpdateCheck_) {
+            {
+                std::lock_guard lock(mutex_);
+                updateChecking_ = true;
+            }
+            Notify(kDataUpdate);
+            const std::optional<std::wstring> tag = CheckForUpdate();
+            {
+                // A failed request keeps the previous answer.
+                std::lock_guard lock(mutex_);
+                updateChecking_ = false;
+                if (tag) {
+                    updateChecked_ = true;
+                    updateTag_ = *tag;
+                }
+            }
+            Notify(kDataUpdate);
+            nextUpdateCheck_ = GetTickCount64() + (uint64_t)(tag ? 24 : 1) * 3600 * 1000;
+        }
+
         uint64_t next = UINT64_MAX;
         if (wantEvents) next = std::min(next, haveFeed ? std::min(nextCalendar, nextList) : nextCalendar);
         if (wantWan) next = std::min(next, nextWan);
+        if (s_.updateCheck) next = std::min(next, nextUpdateCheck_);
         now = GetTickCount64();
         const DWORD wait = next == UINT64_MAX ? INFINITE : (DWORD)(next > now ? next - now : 0);
         const DWORD signaled = WaitForMultipleObjects(2, handles, FALSE, wait);
