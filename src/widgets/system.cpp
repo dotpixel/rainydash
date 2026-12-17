@@ -99,7 +99,7 @@ protected:
         if (showSelf_) {
             g.HLine(left, right, y + 1, k.Dim(0.14f));
             y += kFooterGap;
-            g.TextRow(L"RAINYDASH", footer_, left, y, kFooterHeight, k.Dim(0.5f));
+            g.TextRow(L"RAINYDASH v" RAINYDASH_VERSION, footer_, left, y, kFooterHeight, k.Dim(0.5f));
             const std::wstring self = d.valid ? Fmt(L"%.1f%% · ", d.self) + FormatBytesShort((double)d.selfMemory)
                                               : std::wstring(L"--");
             g.TextRow(self, footerValue_, right, y, kFooterHeight, k.Dim(0.5f), HAlign::Right);
