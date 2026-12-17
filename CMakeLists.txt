@@ -13,6 +13,7 @@ configure_file(src/version.rc.in ${CMAKE_CURRENT_BINARY_DIR}/version.rc @ONLY)
 
 add_executable(rainydash WIN32
     ${CMAKE_CURRENT_BINARY_DIR}/version.rc
+    src/rainydash.rc
     src/main.cpp
     src/app.cpp
     src/config.cpp

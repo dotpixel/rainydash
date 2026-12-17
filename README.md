@@ -167,6 +167,7 @@ composition is done by the system either way.
 | `src/update.*` | update check, download, checksum and replacing the executable |
 | `src/ical.*` | iCalendar parsing and recurrence expansion |
 | `src/config.*` | INI configuration with in-place rewriting of single lines |
+| `src/rainydash.ico` | application icon; redraw it with `tools/make_icon.py` (Python with numpy and Pillow) |
 | `tests/` | unit tests for the calendar parser, configuration writer, formatting and release tags |
 
 ## License

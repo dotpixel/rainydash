@@ -1,0 +1,5 @@
+// Application icon: Explorer shows it for the executable, the app uses it in the tray.
+// Redraw it with tools/make_icon.py.
+#include "resource.h"
+
+IDI_APP ICON "rainydash.ico"

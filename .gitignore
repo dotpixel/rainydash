@@ -3,3 +3,4 @@ out/
 .vs/
 *.user
 CMakeSettings.json
+__pycache__/

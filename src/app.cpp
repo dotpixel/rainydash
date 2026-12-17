@@ -1,6 +1,7 @@
 #include "app.h"
 
 #include "http.h"
+#include "resource.h"
 #include "update.h"
 #include "util.h"
 #include "widgets/widgets.h"
@@ -233,57 +234,11 @@ HWND FindDesktopHost() {
     return progman;
 }
 
-// Small generated tray icon: three meter bars on a rounded gradient tile.
-HICON MakeAppIcon(int size) {
-    BITMAPV5HEADER bi{};
-    bi.bV5Size = sizeof(bi);
-    bi.bV5Width = size;
-    bi.bV5Height = -size;
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    void* bits = nullptr;
-    const HDC screen = GetDC(nullptr);
-    const HBITMAP color = CreateDIBSection(screen, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
-    ReleaseDC(nullptr, screen);
-    if (!color || !bits) return LoadIconW(nullptr, IDI_APPLICATION);
-
-    auto* pixels = static_cast<uint32_t*>(bits);
-    const float radius = 0.24f;
-    const float barTop[3] = {0.48f, 0.26f, 0.60f};
-    for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-            const float u = (x + 0.5f) / size, v = (y + 0.5f) / size;
-            // Rounded-square mask.
-            const float cx = std::clamp(u, radius, 1 - radius), cy = std::clamp(v, radius, 1 - radius);
-            const bool inside = (u - cx) * (u - cx) + (v - cy) * (v - cy) <= radius * radius;
-            uint32_t pixel = 0;
-            if (inside) {
-                int r = (int)(190 + (255 - 190) * v), g = (int)(40 + (150 - 40) * v), b = (int)(120 + (40 - 120) * v);
-                for (int i = 0; i < 3; ++i) {
-                    const float left = 0.22f + i * 0.21f;
-                    if (u >= left && u <= left + 0.14f && v >= barTop[i] && v <= 0.78f) r = g = b = 255;
-                }
-                pixel = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-            }
-            pixels[y * size + x] = pixel;
-        }
-    }
-
-    const HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
-    ICONINFO info{};
-    info.fIcon = TRUE;
-    info.hbmColor = color;
-    info.hbmMask = mask;
-    const HICON icon = CreateIconIndirect(&info);
-    DeleteObject(color);
-    DeleteObject(mask);
-    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+// The application icon (src/rainydash.ico) at the size the tray wants.
+HICON LoadAppIcon(HINSTANCE instance) {
+    const HANDLE icon = LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    return icon ? static_cast<HICON>(icon) : LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 bool AutostartEnabled() {
@@ -859,7 +814,7 @@ int App::Run(HINSTANCE instance) {
     if (!main_ || !sentinel_) return 1;
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-    icon_ = MakeAppIcon(GetSystemMetrics(SM_CXSMICON));
+    icon_ = LoadAppIcon(instance);
     AddTrayIcon();
 
     gfx_.SetSoftware(ToLower(cfg_.Str(L"general", L"renderer", L"software")) != L"gpu");
