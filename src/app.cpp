@@ -6,11 +6,16 @@
 #include "util.h"
 #include "widgets/widgets.h"
 
+#include <commctrl.h>
 #include <shellscalingapi.h>
 
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+
+// Version 6 of the common controls: dialogs in the current Windows style, and TaskDialog.
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' \
+version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
 
@@ -35,6 +40,7 @@ enum Command {
     kCmdExit,
     kCmdUpdate,
     kCmdReleaseNotes,
+    kCmdCheckUpdate,
 };
 
 const wchar_t kInstanceMutex[] = L"Local\\rainydash.single-instance";
@@ -72,6 +78,7 @@ renderer = software
 sampling_interval_ms = 2500
 ; 1 = ask github.com once a day whether a newer release exists. A found
 ; release is offered in the menu and installed only when you choose it.
+; "Check for updates" in the menu asks right away, with either value.
 update_check = 1
 
 [theme]
@@ -239,6 +246,16 @@ HICON LoadAppIcon(HINSTANCE instance) {
     const HANDLE icon = LoadImageW(instance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                    GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     return icon ? static_cast<HICON>(icon) : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+// A dialog can open seconds after the click that asked for it: keep it above
+// whatever got the focus meanwhile.
+HRESULT CALLBACK DialogEvent(HWND hwnd, UINT msg, WPARAM, LPARAM, LONG_PTR) {
+    if (msg == TDN_CREATED) {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        SetForegroundWindow(hwnd);
+    }
+    return S_OK;
 }
 
 bool AutostartEnabled() {
@@ -496,6 +513,10 @@ void App::ShowMenu(POINT pt) {
     AppendMenuW(menu, MF_STRING | (locked_ ? MF_CHECKED : 0), kCmdLock, L"Lock widgets");
     AppendMenuW(menu, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), kCmdAutostart, L"Start with Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    const bool checking = checkAsked_ || hub_.Update().state == UpdateInfo::kChecking;
+    AppendMenuW(menu, MF_STRING | (checking || updating_ || demo_ ? MF_GRAYED : 0), kCmdCheckUpdate,
+                checking ? L"Checking for updates…" : L"Check for updates");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kCmdExit, L"Exit");
 
     SetForegroundWindow(main_);  // otherwise the menu does not close on an outside click
@@ -533,6 +554,12 @@ void App::OnCommand(int id) {
     case kCmdUpdate:
         BeginUpdate();
         break;
+    case kCmdCheckUpdate:
+        if (checkAsked_ || updating_ || demo_) break;
+        checkAsked_ = true;
+        checkFrom_ = hub_.Update().checks;
+        hub_.CheckUpdateNow();
+        break;
     case kCmdReleaseNotes:
         if (const std::wstring tag = hub_.UpdateTag(); !tag.empty()) {
             const std::wstring url = std::wstring(kReleasesUrl) + L"/tag/" + tag;
@@ -543,6 +570,61 @@ void App::OnCommand(int id) {
 }
 
 // --- update ------------------------------------------------------------------
+
+// A standard Windows dialog: a headline, a line of detail and named buttons.
+// Returns the index of the chosen button; Esc and the close button choose the last one.
+int App::Ask(bool warning, const std::wstring& headline, const std::wstring& detail,
+             std::initializer_list<const wchar_t*> labels) {
+    const int kFirst = 100;  // above IDOK, IDCANCEL and the other predefined button ids
+    std::vector<TASKDIALOG_BUTTON> buttons;
+    for (const wchar_t* label : labels) buttons.push_back({kFirst + (int)buttons.size(), label});
+    const int last = (int)buttons.size() - 1;
+
+    TASKDIALOGCONFIG config{sizeof(config)};
+    config.hInstance = instance_;
+    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+    config.pszWindowTitle = L"rainydash";
+    if (warning) {
+        config.pszMainIcon = TD_WARNING_ICON;
+    } else {
+        config.dwFlags |= TDF_USE_HICON_MAIN;
+        config.hMainIcon = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_APP));
+    }
+    config.pszMainInstruction = headline.c_str();
+    config.pszContent = detail.c_str();
+    config.cButtons = (UINT)buttons.size();
+    config.pButtons = buttons.data();
+    config.nDefaultButton = kFirst;
+    config.pfCallback = DialogEvent;
+
+    int chosen = 0;
+    if (FAILED(TaskDialogIndirect(&config, &chosen, nullptr, nullptr))) return last;
+    return chosen >= kFirst ? chosen - kFirst : last;
+}
+
+// Answers "Check for updates" once a request has finished after it was chosen.
+// The daily check stays silent: its result is in the SYS footer and the menu.
+void App::ReportUpdateCheck() {
+    const UpdateInfo info = hub_.Update();
+    if (!checkAsked_ || info.checks == checkFrom_) return;
+    checkAsked_ = false;
+    const std::wstring current = Utf8ToWide(RAINYDASH_VERSION);
+    if (info.failed) {
+        if (Ask(true, L"Could not check for updates", L"GitHub did not answer. Try again later, or look at the releases page.",
+                {L"Open releases page", L"Close"}) == 0) {
+            ShellExecuteW(nullptr, L"open", std::wstring(kReleasesUrl).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    } else if (info.tag.empty()) {
+        Ask(false, L"rainydash is up to date", Fmt(L"Version %s is the latest release.", current.c_str()), {L"OK"});
+    } else {
+        const std::wstring detail = Fmt(
+            L"This is version %s. The update downloads the new executable, verifies it and restarts rainydash.",
+            current.c_str());
+        if (Ask(false, Fmt(L"rainydash %s is available", info.tag.c_str() + 1), detail, {L"Update now", L"Not now"}) == 0) {
+            BeginUpdate();
+        }
+    }
+}
 
 void App::BeginUpdate() {
     const std::wstring tag = hub_.UpdateTag();
@@ -581,9 +663,11 @@ void App::FinishUpdate(std::wstring error) {
     Log(L"update: %s", error.c_str());
     updating_ = false;
     for (auto& widget : widgets_) widget->OnData(kDataUpdate);
-    const std::wstring text = Fmt(
-        L"The update could not be installed:\n%s\n\nOpen the release page to download it manually?", error.c_str());
-    if (MessageBoxW(nullptr, text.c_str(), L"rainydash", MB_ICONWARNING | MB_YESNO) == IDYES) OnCommand(kCmdReleaseNotes);
+    error[0] = (wchar_t)towupper(error[0]);  // "download: ..." reads as a sentence in the dialog
+    const std::wstring detail = Fmt(L"%s.\n\nYou can download it manually from the release page.", error.c_str());
+    if (Ask(true, L"The update could not be installed", detail, {L"Open release page", L"Close"}) == 0) {
+        OnCommand(kCmdReleaseNotes);
+    }
 }
 
 void App::ArmMinuteTimer() {
@@ -609,6 +693,7 @@ LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Shell_NotifyIconW(NIM_MODIFY, &tray_);
         }
         for (auto& widget : widgets_) widget->OnData((int)wp);
+        if (wp == kDataUpdate) ReportUpdateCheck();
         return 0;
 
     case WM_APP_UPDATE: {

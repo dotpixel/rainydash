@@ -56,8 +56,7 @@ void DataHub::Start(HWND notify, const HubSettings& settings) {
     if (s_.updateCheck && !nextUpdateCheck_) nextUpdateCheck_ = GetTickCount64() + 60 * 1000;
     if (s_.needSystem || s_.needProcesses || s_.needNetwork) sampler_ = std::thread([this] { SamplerThread(); });
     if ((s_.needEvents && !s_.calendarUrl.empty()) || (s_.needNetwork && !s_.wanUrl.empty()) || s_.updateCheck) {
-        refresh_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        fetcher_ = std::thread([this] { FetchThread(); });
+        StartFetcher();
     }
     if (s_.needNetwork && !s_.services.empty()) services_ = std::thread([this] { ServiceThread(); });
 }
@@ -171,11 +170,28 @@ void DataHub::Stop() {
     if (services_.joinable()) services_.join();
     if (stop_) CloseHandle(stop_);
     if (refresh_) CloseHandle(refresh_);
-    stop_ = refresh_ = nullptr;
+    if (check_) CloseHandle(check_);
+    stop_ = refresh_ = check_ = nullptr;
 }
 
 void DataHub::RefreshNow() {
     if (refresh_) SetEvent(refresh_);
+}
+
+void DataHub::CheckUpdateNow() {
+    if (!stop_ || s_.demo) return;  // demo: no network requests
+    updateRequested_ = true;
+    if (fetcher_.joinable()) {
+        SetEvent(check_);
+    } else {
+        StartFetcher();  // nothing is fetched on a schedule: the thread starts for this request
+    }
+}
+
+void DataHub::StartFetcher() {
+    refresh_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    check_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    fetcher_ = std::thread([this] { FetchThread(); });
 }
 
 void DataHub::Notify(DataKind kind) {
@@ -212,7 +228,7 @@ CalendarLoad DataHub::Calendar() {
 
 UpdateInfo DataHub::Update() {
     std::lock_guard lock(mutex_);
-    UpdateInfo info{UpdateInfo::kUnknown, updateTag_};
+    UpdateInfo info{UpdateInfo::kUnknown, updateTag_, updateFailed_, updateChecks_};
     if (updateChecking_) {
         info.state = UpdateInfo::kChecking;
     } else if (updateChecked_) {
@@ -343,7 +359,7 @@ void DataHub::FetchThread() {
     bool haveFeed = false, refreshFailed = false;
     int64_t loadedMonth = 0;
     uint64_t nextCalendar = 0, nextWan = 0, nextList = 0;
-    const HANDLE handles[2] = {stop_, refresh_};
+    const HANDLE handles[3] = {stop_, refresh_, check_};
 
     for (;;) {
         uint64_t now = GetTickCount64();
@@ -415,8 +431,9 @@ void DataHub::FetchThread() {
             nextWan = GetTickCount64() + (uint64_t)(ip.empty() ? 60 : std::max(30, s_.wanRefreshS)) * 1000;
         }
 
-        // Once a day; an hour after a failed request. "Refresh data" does not repeat it.
-        if (s_.updateCheck && now >= nextUpdateCheck_) {
+        // Once a day, an hour after a failed request, and when "Check for updates"
+        // asks. "Refresh data" does not repeat it.
+        if (updateRequested_.exchange(false) || (s_.updateCheck && now >= nextUpdateCheck_)) {
             {
                 std::lock_guard lock(mutex_);
                 updateChecking_ = true;
@@ -427,6 +444,8 @@ void DataHub::FetchThread() {
                 // A failed request keeps the previous answer.
                 std::lock_guard lock(mutex_);
                 updateChecking_ = false;
+                updateFailed_ = !tag;
+                ++updateChecks_;
                 if (tag) {
                     updateChecked_ = true;
                     updateTag_ = *tag;
@@ -442,7 +461,7 @@ void DataHub::FetchThread() {
         if (s_.updateCheck) next = std::min(next, nextUpdateCheck_);
         now = GetTickCount64();
         const DWORD wait = next == UINT64_MAX ? INFINITE : (DWORD)(next > now ? next - now : 0);
-        const DWORD signaled = WaitForMultipleObjects(2, handles, FALSE, wait);
+        const DWORD signaled = WaitForMultipleObjects(3, handles, FALSE, wait);
         if (signaled == WAIT_OBJECT_0) break;
         if (signaled == WAIT_OBJECT_0 + 1) nextCalendar = nextWan = 0;
     }

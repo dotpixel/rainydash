@@ -57,7 +57,7 @@ Prebuilt executables are attached to the [releases](../../releases).
 ## Run
 
 Start `rainydash.exe`. Right-click any widget or the tray icon for the menu: refresh data,
-reload or open the configuration, lock widgets, start with Windows, exit.
+reload or open the configuration, lock widgets, start with Windows, check for updates, exit.
 
 | Option | Purpose |
 |---|---|
@@ -84,7 +84,8 @@ the install portable.
   The update downloads the new executable from the release, checks its SHA-256, puts it in
   place of the running one and restarts rainydash. If that fails, for example in a folder
   that isn't writable, the old executable stays and rainydash offers to open the release
-  page. `[general] update_check = 0` turns the daily check off.
+  page. `[general] update_check = 0` turns the daily check off. "Check for updates" in the
+  menu asks GitHub right away, with either setting, and shows the answer in a dialog.
 - **Theme.** `[theme]` sets colors and fonts. Orange (`accent`) marks the current event
   and date. Blue (`active`) indicates calendar loading or CPU/GPU activity at or above
   `[system] active_percent` (50% by default), including individual entries in Processes.
@@ -141,6 +142,7 @@ rainydash has no telemetry. It makes only these requests:
 - one request to `https://github.com/dotpixel/rainydash/releases/latest` a minute after start
   and then once a day, to learn the tag of the latest release. It sends no version or
   identifier and downloads no response body. Set `[general] update_check = 0` to turn it off.
+  "Check for updates" in the menu sends the same request when you choose it.
   Choosing "Update" in the menu downloads two files from that release.
 
 ## Performance

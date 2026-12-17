@@ -4,6 +4,7 @@
 #include "ical.h"
 #include "sysmon.h"
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -34,6 +35,9 @@ struct UpdateInfo {
     };
     State state = kUnknown;
     std::wstring tag;  // "v1.3.0", kept while the next check runs
+    // The last request got no answer; `state` and `tag` are from the one before.
+    bool failed = false;
+    unsigned checks = 0;  // finished requests: tells a new answer from the previous one
 };
 
 struct HubSettings {
@@ -85,6 +89,8 @@ public:
     void Stop();
     // Re-download the calendar and the external address right away.
     void RefreshNow();
+    // Ask GitHub about a newer release right away, whatever update_check says.
+    void CheckUpdateNow();
 
     SysData Sys();
     ProcData Procs();
@@ -97,6 +103,7 @@ public:
 
 private:
     void FillDemo();
+    void StartFetcher();
     void SamplerThread();
     void FetchThread();
     void ServiceThread();
@@ -106,6 +113,7 @@ private:
     HWND notify_ = nullptr;
     HANDLE stop_ = nullptr;
     HANDLE refresh_ = nullptr;
+    HANDLE check_ = nullptr;
     std::thread sampler_, fetcher_, services_;
 
     std::mutex mutex_;
@@ -118,6 +126,8 @@ private:
     EventsData events_;
     CalendarLoad calendar_;
     std::wstring updateTag_;
-    bool updateChecking_ = false, updateChecked_ = false;
+    bool updateChecking_ = false, updateChecked_ = false, updateFailed_ = false;
+    unsigned updateChecks_ = 0;
     uint64_t nextUpdateCheck_ = 0;  // tick count; survives a configuration reload
+    std::atomic<bool> updateRequested_{false};  // by CheckUpdateNow; survives a reload too
 };

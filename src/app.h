@@ -9,6 +9,7 @@
 #include "kit.h"
 #include "widget.h"
 
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <thread>
@@ -56,6 +57,9 @@ private:
     void ArmMinuteTimer();
     void AddTrayIcon();
     void SetTrayTip();
+    int Ask(bool warning, const std::wstring& headline, const std::wstring& detail,
+            std::initializer_list<const wchar_t*> buttons);
+    void ReportUpdateCheck();
     void BeginUpdate();
     void FinishUpdate(std::wstring error);
     int Dump(const std::wstring& path);
@@ -81,5 +85,7 @@ private:
     bool deviceLostPending_ = false;
     bool demo_ = false;  // --demo: made-up data instead of the real machine
     bool updating_ = false;
+    bool checkAsked_ = false;  // "Check for updates" is waiting for its answer
+    unsigned checkFrom_ = 0;   // UpdateInfo::checks when it was chosen
     int foregroundRechecks_ = 0;
 };

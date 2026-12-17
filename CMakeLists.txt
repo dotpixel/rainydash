@@ -46,7 +46,7 @@ target_compile_options(rainydash PRIVATE /W4 /utf-8 /permissive- /EHsc /MP)
 # Everything below ships with Windows / the Windows SDK - no third-party dependencies.
 target_link_libraries(rainydash PRIVATE
     d2d1 d3d11 dxgi dcomp dwrite dxguid
-    pdh iphlpapi ws2_32 winhttp bcrypt icu ntdll shcore)
+    pdh iphlpapi ws2_32 winhttp bcrypt icu ntdll shcore comctl32)
 
 # Unit tests: ctest --test-dir build -C Release
 enable_testing()
