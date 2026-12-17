@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <ctime>
+#include <optional>
 
 namespace {
 
@@ -30,7 +31,6 @@ void DataHub::Start(HWND notify, const HubSettings& settings) {
     s_ = settings;
     notify_ = notify;
     stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    refresh_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     {
         std::lock_guard lock(mutex_);
         sys_ = SysData();
@@ -38,6 +38,7 @@ void DataHub::Start(HWND notify, const HubSettings& settings) {
         procs_ = ProcData();
         net_ = NetData();
         wanIp_.clear();
+        serviceStatus_ = {};
         events_ = EventsData();
         calendar_ = {};
         events_.message = s_.calendarUrl.empty() ? L"Set [events] url in the config" : L"Loading...";
@@ -47,7 +48,11 @@ void DataHub::Start(HWND notify, const HubSettings& settings) {
         return;
     }
     if (s_.needSystem || s_.needProcesses || s_.needNetwork) sampler_ = std::thread([this] { SamplerThread(); });
-    if (s_.needEvents || s_.needNetwork) fetcher_ = std::thread([this] { FetchThread(); });
+    if ((s_.needEvents && !s_.calendarUrl.empty()) || (s_.needNetwork && !s_.wanUrl.empty())) {
+        refresh_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        fetcher_ = std::thread([this] { FetchThread(); });
+    }
+    if (s_.needNetwork && !s_.services.empty()) services_ = std::thread([this] { ServiceThread(); });
 }
 
 // Fixed, plausible values for every widget; nothing is read from the machine
@@ -95,6 +100,14 @@ void DataHub::FillDemo() {
     net_.inRate = 3.2 * MB;
     net_.outRate = 184.0 * 1024.0;
     net_.lanIp = L"192.168.1.24";
+    net_.adapter = L"Ethernet";
+    net_.linkBps = 1000000000;
+    net_.vpn = true;
+    net_.target = L"192.168.1.1";
+    for (int i = 0; i < PingHistory::kSize; ++i) net_.ping.Add(18 + (i * 7) % 9 + (i == 19 ? 25 : 0));
+    net_.today.received = 18432ull * 1024 * 1024;
+    net_.today.sent = 2150ull * 1024 * 1024;
+    serviceStatus_.fill(200);
     net_.connectivity = 2;
     net_.valid = true;
     wanIp_ = L"203.0.113.7";  // documentation address range
@@ -148,6 +161,7 @@ void DataHub::Stop() {
     if (stop_) SetEvent(stop_);
     if (sampler_.joinable()) sampler_.join();
     if (fetcher_.joinable()) fetcher_.join();
+    if (services_.joinable()) services_.join();
     if (stop_) CloseHandle(stop_);
     if (refresh_) CloseHandle(refresh_);
     stop_ = refresh_ = nullptr;
@@ -174,7 +188,8 @@ ProcData DataHub::Procs() {
 NetData DataHub::Net() {
     std::lock_guard lock(mutex_);
     NetData copy = net_;
-    copy.wanIp = wanIp_;
+    if (copy.connectivity == 2) copy.wanIp = wanIp_;
+    copy.services = serviceStatus_;
     return copy;
 }
 
@@ -189,20 +204,22 @@ CalendarLoad DataHub::Calendar() {
 }
 
 void DataHub::SamplerThread() {
-    SysMon mon(s_.needSystem && s_.showVram);
-    NetMon net;
+    // A network-only sampler needs neither GPU performance counters nor a process buffer.
+    std::optional<SysMon> mon;
+    if (s_.needSystem || s_.needProcesses) mon.emplace(s_.needSystem && s_.showVram);
+    NetMon net(s_.needNetwork ? s_.pingTarget : L"off");
     NetData netData;
+    netData.today = today_;
 
     // Prime the delta-based counters, then take the first real sample a second later.
     double cpu = 0, self = 0;
-    mon.SampleCpu(cpu, self);
+    if (s_.needSystem) mon->SampleCpu(cpu, self);
     if (s_.needProcesses) {
         ProcData scratch;
-        mon.SampleProcesses(0, 0, scratch);
+        mon->SampleProcesses(0, 0, scratch);
     }
     if (s_.needNetwork) {
         net.Sample(netData, (size_t)s_.netHistory);
-        net.RefreshAddress(netData);
         netData.inHist.clear();
         netData.outHist.clear();
     }
@@ -210,11 +227,11 @@ void DataHub::SamplerThread() {
     const uint64_t start = GetTickCount64();
     uint64_t nextSystem = start + 1000, nextProcesses = start + 1000, nextNetwork = start + 1000;
     uint64_t lastGpu = 0;
-    int systemTick = 0, networkTick = 0;
+    int systemTick = 0;
 
     auto collectGpu = [&](uint64_t now) {
         if (now - lastGpu < 900) return;
-        mon.CollectGpu();
+        mon->CollectGpu();
         lastGpu = now;
     };
 
@@ -224,12 +241,12 @@ void DataHub::SamplerThread() {
         if (s_.needSystem && now >= nextSystem) {
             SysData d;
             d.cpuName = s_.cpuName;
-            mon.SampleCpu(d.cpu, d.self);
+            mon->SampleCpu(d.cpu, d.self);
             d.ram = SysMon::RamPercent();
             d.selfMemory = SysMon::SelfMemory();
             collectGpu(now);
-            d.gpu = mon.GpuTotal();
-            if (s_.showVram) mon.ReadVram(d.vramUsed, d.vramTotal);
+            d.gpu = mon->GpuTotal();
+            if (s_.showVram) mon->ReadVram(d.vramUsed, d.vramTotal);
             // Disk usage changes slowly: refresh it on every other tick.
             if (systemTick++ % 2 == 0) {
                 for (const std::wstring& drive : s_.drives) {
@@ -250,7 +267,7 @@ void DataHub::SamplerThread() {
         if (s_.needProcesses && now >= nextProcesses) {
             collectGpu(now);
             ProcData d;
-            mon.SampleProcesses(s_.topProcesses, s_.topGpuProcesses, d);
+            mon->SampleProcesses(s_.topProcesses, s_.topGpuProcesses, d);
             {
                 std::lock_guard lock(mutex_);
                 procs_ = std::move(d);
@@ -261,7 +278,6 @@ void DataHub::SamplerThread() {
 
         if (s_.needNetwork && now >= nextNetwork) {
             net.Sample(netData, (size_t)s_.netHistory);
-            if (++networkTick % 5 == 0) net.RefreshAddress(netData);
             {
                 std::lock_guard lock(mutex_);
                 net_ = netData;
@@ -278,6 +294,22 @@ void DataHub::SamplerThread() {
         const DWORD wait = next == UINT64_MAX ? INFINITE : (DWORD)(next > now ? next - now : 0);
         if (WaitForSingleObject(stop_, wait) == WAIT_OBJECT_0) break;
     }
+    today_ = netData.today;  // carry totals through a configuration reload
+}
+
+void DataHub::ServiceThread() {
+    do {
+        for (size_t i = 0; i < s_.services.size(); ++i) {
+            if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) return;
+            const int status = (int)HttpStatus(s_.services[i].url);
+            std::lock_guard lock(mutex_);
+            const int result = status ? status : -1;
+            if (serviceStatus_[i] != result) {
+                serviceStatus_[i] = result;
+                Notify(kDataNetwork);
+            }
+        }
+    } while (WaitForSingleObject(stop_, s_.serviceRefreshS * 1000) == WAIT_TIMEOUT);
 }
 
 void DataHub::FetchThread() {

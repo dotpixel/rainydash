@@ -48,12 +48,17 @@ struct HubSettings {
     int calendarRefreshS = 600;
     int eventCount = 8;
 
+    std::wstring pingTarget;
+    struct Service {
+        std::wstring name, url;
+    };
+    std::vector<Service> services;
+    int serviceRefreshS = 60;
     std::wstring wanUrl;
     int wanRefreshS = 300;
 };
 
-// Owns the background threads: one samples local metrics, the other does
-// network requests. Widgets read immutable snapshot copies on the UI thread.
+// Background samplers publish snapshots. Widgets only read copies on the UI thread.
 class DataHub {
 public:
     DataHub() = default;
@@ -76,19 +81,22 @@ private:
     void FillDemo();
     void SamplerThread();
     void FetchThread();
+    void ServiceThread();
     void Notify(DataKind kind);
 
     HubSettings s_;
     HWND notify_ = nullptr;
     HANDLE stop_ = nullptr;
     HANDLE refresh_ = nullptr;
-    std::thread sampler_, fetcher_;
+    std::thread sampler_, fetcher_, services_;
 
     std::mutex mutex_;
     SysData sys_;
     ProcData procs_;
     NetData net_;
     std::wstring wanIp_;
+    std::array<int, 3> serviceStatus_{};
+    NetworkDay today_;
     EventsData events_;
     CalendarLoad calendar_;
 };

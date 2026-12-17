@@ -1,7 +1,7 @@
-// Unit tests for the parts that are easy to get subtly wrong: iCalendar
-// recurrence expansion and in-place config rewriting. Run: ctest -C Release.
+// Run: ctest -C Release.
 #include "config.h"
 #include "ical.h"
+#include "netquality.h"
 #include "util.h"
 
 #include <cstdio>
@@ -243,6 +243,37 @@ void TestConfig() {
     DeleteFileW(path.c_str());
 }
 
+void TestNetworkQuality() {
+    PingHistory ping;
+    ping.Add(0);
+    CHECK(ping.Latest() == 0 && ping.Jitter() < 0);
+    ping.Add(8);
+    ping.Add(-1);
+    CHECK(ping.Latest() < 0 && ping.Lost() == 1 && ping.Jitter() == 8);
+    ping.Add(60);
+    ping.Add(56);
+    CHECK(ping.Jitter() == 6);  // don't bridge a timeout with a fictitious 52 ms jump
+    CHECK(ping.Variation(0) < 0 && ping.Variation(1) == 8 && ping.Variation(2) < 0);
+    CHECK(ping.Variation(3) < 0 && ping.Variation(4) == 4);
+    for (int i = 0; i < PingHistory::kSize - 2; ++i) ping.Add(56);
+    CHECK(ping.Lost() == 0 && ping.Jitter() > 0);
+    ping.Add(56);
+    CHECK(ping.Jitter() == 0);
+    for (int i = 0; i < PingHistory::kSize; ++i) ping.Add(-1);
+    CHECK(ping.Lost() == ping.count && ping.Jitter() < 0);
+
+    NetworkDay day;
+    day.Update(100, 101, false, 0, 0);
+    day.Update(100, 102, true, 50, 10);
+    day.Update(100, 103, false, 80, 3);
+    day.Update(100, 104, false, 0, 0);
+    day.Update(100, 105, true, 0, 0);
+    CHECK(day.drops == 1 && day.lastDrop == 103 && day.offlineHistory == 0b10110);
+    CHECK(day.received == 130 && day.sent == 13);
+    day.Update(86500, 86501, true, 70, 40);
+    CHECK(day.drops == 0 && day.received == 0 && day.sent == 0 && day.lastDrop == 103);
+}
+
 void TestFormatting() {
     tm t{};
     t.tm_year = 126;
@@ -293,6 +324,7 @@ int main() {
     TestSplitSeriesAndDuplicates();
     TestConfig();
     TestFormatting();
+    TestNetworkQuality();
     TestIsoWeek();
     printf(g_failures ? "%d check(s) FAILED\n" : "all tests passed\n", g_failures);
     return g_failures ? 1 : 0;

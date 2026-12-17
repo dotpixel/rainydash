@@ -1,4 +1,6 @@
 #pragma once
+#include "netquality.h"
+
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -40,6 +42,12 @@ struct NetData {
     double inRate = 0, outRate = 0;      // bytes per second, smoothed
     std::vector<float> inHist, outHist;  // oldest first
     std::wstring lanIp, wanIp;
+    std::wstring adapter, target;
+    uint64_t linkBps = 0;
+    bool vpn = false;
+    PingHistory ping;
+    NetworkDay today;
+    std::array<int, 3> services{};  // 0 pending, -1 transport error, otherwise HTTP status
     int connectivity = 2;  // 0 = no network, 1 = no internet, 2 = online
     bool valid = false;
 };
@@ -74,14 +82,17 @@ private:
 
 class NetMon {
 public:
-    // Byte rates summed over the physical network adapters that are up.
+    explicit NetMon(const std::wstring& target);
+    ~NetMon();
+    // Collect the previous asynchronous echo, update the route and start the next echo.
     void Sample(NetData& data, size_t historyLength);
-    // Address of the interface that routes to the internet, plus connectivity state.
-    void RefreshAddress(NetData& data);
     // Interface table summary for the diagnostic dump.
     static std::wstring Describe();
 
 private:
+    struct Probe;
+    std::unique_ptr<Probe> probe_;
+    uint32_t route_ = 0;
     uint64_t signature_ = 0;  // identifies the set of adapters behind the totals
     uint64_t lastIn_ = 0, lastOut_ = 0, lastTick_ = 0;
     bool primed_ = false;

@@ -146,6 +146,14 @@ scale = 1.0
 ; Leave empty to make no such request.
 wan_url = https://checkip.amazonaws.com/
 wan_interval_s = 300
+; Click NET to switch views: traffic, quality, services (when configured).
+view = traffic
+; ICMP once per network sample: gateway, a single IPv4 address, or off.
+ping_target = gateway
+; Optional HTTP health endpoints (1-3). No requests unless a URL is set.
+;service_1_name = Intranet
+;service_1_url = https://intranet.example/health
+service_interval_s = 60
 
 [events]
 enabled = 1
@@ -383,6 +391,14 @@ HubSettings App::BuildSettings() const {
 
     s.wanUrl = cfg_.Str(L"network", L"wan_url");
     s.wanRefreshS = std::clamp(cfg_.Int(L"network", L"wan_interval_s", 300), 30, 86400);
+    s.pingTarget = ToLower(cfg_.Str(L"network", L"ping_target", L"gateway"));
+    s.serviceRefreshS = std::clamp(cfg_.Int(L"network", L"service_interval_s", 60), 30, 86400);
+    for (int i = 1; i <= 3; ++i) {
+        auto url = cfg_.Str(L"network", Fmt(L"service_%d_url", i));
+        if (url.empty()) continue;
+        auto name = cfg_.Str(L"network", Fmt(L"service_%d_name", i), Fmt(L"Service %d", i));
+        s.services.push_back({std::move(name), std::move(url)});
+    }
 
     if (demo_) {
         s.demo = true;
@@ -632,7 +648,7 @@ int App::Dump(const std::wstring& path) {
                            s.processIntervalMs, s.networkIntervalMs);
 
     SysMon mon(s.showVram);
-    NetMon net;
+    NetMon net(s.needNetwork && !s.demo ? s.pingTarget : L"off");
     NetData nd;
     ProcData pd;
     double cpu = 0, self = 0;
@@ -644,7 +660,6 @@ int App::Dump(const std::wstring& path) {
     mon.CollectGpu();
     mon.SampleProcesses(s.topProcesses, s.topGpuProcesses, pd);
     net.Sample(nd, 200);
-    net.RefreshAddress(nd);
 
     out += Fmt(L"cpu name: %s\r\ncpu %.1f%%  self %.1f%%  gpu %.1f%%  ram %.1f%%\r\n", s.cpuName.c_str(), cpu, self,
                mon.GpuTotal(), SysMon::RamPercent());
@@ -668,6 +683,8 @@ int App::Dump(const std::wstring& path) {
     for (const ProcEntry& p : pd.gpu) out += Fmt(L"  %s ×%u  %.1f%%\r\n", p.name.c_str(), p.instances, p.value);
     out += Fmt(L"net: in %s/s  out %s/s  lan %s  connectivity %d\r\n", FormatBytes(nd.inRate).c_str(),
                FormatBytes(nd.outRate).c_str(), nd.lanIp.c_str(), nd.connectivity);
+    out += Fmt(L"route: %s  link=%llu bps  vpn=%d  target=%s  rtt_ms=%d  samples=%d\r\n",
+               nd.adapter.c_str(), nd.linkBps, nd.vpn, nd.target.c_str(), nd.ping.Latest(), nd.ping.count);
     out += NetMon::Describe();
 
     if (s.calendarUrl.empty()) {

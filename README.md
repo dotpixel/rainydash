@@ -15,7 +15,7 @@ C++20, Direct2D + DirectWrite + DirectComposition, no third-party dependencies.
 - **Calendar** with daily meeting load. Click to switch between the current month and week.
 - **Top processes** by CPU, memory and GPU, with instance counts and optional CPU history.
 - **System**: CPU and GPU history, RAM, dedicated video memory and free disk space.
-- **Network**: download and upload rates with history, LAN and public IP address.
+- **Network**: traffic graphs, LAN and public IP, VPN and connection quality. Click to switch views.
 - **Agenda**: upcoming events from any iCalendar feed (Google Calendar and others), with
   recurring events, moved and cancelled occurrences and time zones handled.
 
@@ -102,6 +102,20 @@ the install portable.
   space used. Set e.g. `disk_d_warn_free_gb = 150` to warn at or below 150 GB free on D:
   instead of using `warn_percent`. Sizes use powers of 1024.
 
+- **Network.** Click NET to cycle through traffic, quality and optional services. Choose the
+  initial `[network] view` (`traffic`, `quality` or `services`). `VPN` means Windows reports
+  an active adapter identified by type or name as a VPN, not that all traffic is protected.
+  Link speed is the IPv4 route adapter's reported receive speed, not measured throughput.
+  The header always shows the sampling interval. The traffic view shows the last 30 probes
+  under each metric, newest at right. Each bar covers two probes: peak round-trip time,
+  largest change between replies, or any missed reply. The numbers use individual probes.
+  `PING` measures the displayed target, not necessarily the internet. `JITTER` averages absolute
+  differences between adjacent successful round trips. `LOSS` counts missed replies in the last
+  30 probes (900 ms timeout); a gateway can block ICMP while the connection is healthy.
+  The bottom strip tracks 30 Windows connectivity samples, newest at right. `DROPS` counts
+  transitions out of online, not missed pings. Daily totals cover time monitored since launch
+  and reset at local midnight. No history is written to disk.
+
 ## Privacy and network
 
 rainydash has no telemetry. It makes only these requests:
@@ -109,7 +123,14 @@ rainydash has no telemetry. It makes only these requests:
 - the calendar feed you configure in `[events] url`, every 10 minutes by default;
 - your public IP address from `https://checkip.amazonaws.com/`, every 5 minutes by default.
   Clear `[network] wan_url` to turn this off, or point it at another service that returns
-  the address as plain text.
+  the address as plain text;
+- one ICMP echo per NET sample (default 2.5 s, at most one outstanding) to the IPv4 route's
+  gateway. Set `[network] ping_target = off` to disable it or specify a single IPv4 address
+  instead of `gateway`. No gateway means no automatic probe;
+- optional HTTP(S) GET checks of up to three health endpoints. Set `[network] service_1_name`
+  and `service_1_url` (also `_2_`, `_3_`). Only 2xx is healthy; redirects aren't followed.
+  `service_interval_s = 60` is the pause between rounds (30–86400 s). Clear URLs to disable
+  checks; none are configured by default.
 
 ## Performance
 

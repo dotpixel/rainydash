@@ -6,6 +6,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 #include <iphlpapi.h>
+#include <icmpapi.h>
 #include <netioapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -398,47 +399,164 @@ std::wstring NetMon::Describe() {
     return out;
 }
 
+namespace {
+
+std::wstring AddressText(DWORD address) {
+    if (!address) return {};
+    IN_ADDR ip{};
+    ip.S_un.S_addr = address;
+    wchar_t text[INET_ADDRSTRLEN];
+    return InetNtopW(AF_INET, &ip, text, _countof(text)) ? text : L"";
+}
+
+bool IsVpn(const MIB_IF_ROW2& row) {
+    if (row.InterfaceAndOperStatusFlags.HardwareInterface || row.InterfaceAndOperStatusFlags.FilterInterface)
+        return false;
+    if (row.Type == IF_TYPE_PPP || row.TunnelType == TUNNEL_TYPE_IPHTTPS) return true;
+    // Several VPN clients present as virtual Ethernet, as do Hyper-V and WSL.
+    // Don't infer VPN from the absence of the hardware flag alone.
+    for (const wchar_t* marker : {L"VPN", L"AnyConnect", L"WireGuard", L"Wintun", L"Tailscale", L"TAP-Windows"}) {
+        if (FindStringOrdinal(FIND_FROMSTART, row.Description, -1, marker, -1, TRUE) >= 0 ||
+            FindStringOrdinal(FIND_FROMSTART, row.Alias, -1, marker, -1, TRUE) >= 0) return true;
+    }
+    return false;
+}
+
+int Connectivity(bool routed) {
+    NL_NETWORK_CONNECTIVITY_HINT hint{};
+    if (GetNetworkConnectivityHint(&hint) == NO_ERROR) {
+        if (hint.ConnectivityLevel == NetworkConnectivityLevelHintNone) return 0;
+        if (hint.ConnectivityLevel == NetworkConnectivityLevelHintLocalAccess) return 1;
+    }
+    return routed ? 2 : 0;
+}
+
+}  // namespace
+
+// One in-flight echo. Only consume completed replies on sampler ticks, never wait
+// for a remote host on the shared CPU/GPU sampling path.
+struct NetMon::Probe {
+    HANDLE icmp = IcmpCreateFile();
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    alignas(ICMP_ECHO_REPLY) BYTE reply[sizeof(ICMP_ECHO_REPLY) + 8]{};
+    DWORD fixed = 0, destination = 0;
+    bool pending = false, discard = false;
+
+    ~Probe() {
+        if (pending) WaitForSingleObject(done, INFINITE);  // keep the reply buffer alive until completion
+        if (icmp != INVALID_HANDLE_VALUE) IcmpCloseHandle(icmp);
+        if (done) CloseHandle(done);
+    }
+
+    void Tick(NetData& data, DWORD gateway, bool changed) {
+        const DWORD target = fixed ? fixed : gateway;
+        if (changed || target != destination) {
+            data.ping = {};
+            destination = target;
+            data.target = AddressText(target);
+            discard = pending;
+        }
+        if (pending) {
+            if (WaitForSingleObject(done, 0) != WAIT_OBJECT_0) return;
+            pending = false;
+            const DWORD replies = IcmpParseReplies(reply, sizeof(reply));
+            const auto* echo = reinterpret_cast<const ICMP_ECHO_REPLY*>(reply);
+            if (!discard) {
+                if (replies && echo->Status == IP_SUCCESS) data.ping.Add((int)echo->RoundTripTime);
+                else if (replies || GetLastError() == IP_REQ_TIMED_OUT) data.ping.Add(-1);
+            }
+            discard = false;
+        }
+        if (!target || !done || icmp == INVALID_HANDLE_VALUE) return;
+        ResetEvent(done);
+        const DWORD rc = IcmpSendEcho2(icmp, done, nullptr, nullptr, target, nullptr, 0, nullptr,
+                                       reply, sizeof(reply), 900);
+        pending = !rc && GetLastError() == ERROR_IO_PENDING;
+    }
+};
+
+NetMon::NetMon(const std::wstring& target) {
+    if (target.empty() || target == L"off") return;
+    IN_ADDR ip{};
+    if (target != L"gateway" && (InetPtonW(AF_INET, target.c_str(), &ip) != 1 ||
+        !ip.S_un.S_un_b.s_b1 || ip.S_un.S_un_b.s_b1 >= 224)) return;
+    probe_ = std::make_unique<Probe>();
+    probe_->fixed = ip.S_un.S_addr;
+}
+
+NetMon::~NetMon() = default;
+
 void NetMon::Sample(NetData& data, size_t historyLength) {
     // Traffic is counted on the physical adapters that are up. The interface the
     // default route points at is often a VPN's virtual adapter, which reports no
     // byte counters at all, while tunnelled traffic still crosses a physical NIC.
     // Machines without a "hardware" adapter (some VMs) fall back to the route's interface.
+    SOCKADDR_INET dest{}, source{};
+    dest.Ipv4.sin_family = AF_INET;
+    dest.Ipv4.sin_addr.S_un.S_addr = 0x08080808;  // route lookup only, no traffic
+    MIB_IPFORWARD_ROW2 route{};
+    DWORD best = 0;
+    const bool haveBest = GetBestInterface(dest.Ipv4.sin_addr.S_un.S_addr, &best) == NO_ERROR &&
+                          GetBestRoute2(nullptr, best, nullptr, &dest, 0, &route, &source) == NO_ERROR;
+    if (!haveBest) best = 0;
+    const DWORD gateway = haveBest ? route.NextHop.Ipv4.sin_addr.S_un.S_addr : 0;
+    const int connectivity = Connectivity(haveBest);
+    const bool changed = route_ != best || data.connectivity != connectivity;
+    data.connectivity = connectivity;
+    route_ = best;
+    data.lanIp = AddressText(source.Ipv4.sin_addr.S_un.S_addr);
+    if (probe_) probe_->Tick(data, gateway, changed);
+
     uint64_t in = 0, out = 0, signature = 0;
     bool have = false;
+    data.adapter.clear();
+    data.linkBps = 0;
+    data.vpn = false;
     MIB_IF_TABLE2* table = nullptr;
-    if (GetIfTable2(&table) == NO_ERROR) {
-        DWORD best = 0;
-        const bool haveBest = GetBestInterface(0x08080808 /* 8.8.8.8, route lookup only */, &best) == NO_ERROR;
+    // Enumerate state for VPN and route changes, but query counters only for traffic sources.
+    if (GetIfTable2Ex(MibIfTableNormalWithoutStatistics, &table) == NO_ERROR) {
+        auto addCounters = [&](const MIB_IF_ROW2& row) {
+            MIB_IF_ROW2 counters{};
+            counters.InterfaceLuid = row.InterfaceLuid;
+            if (GetIfEntry2(&counters) != NO_ERROR || counters.OperStatus != IfOperStatusUp) return false;
+            in += counters.InOctets;
+            out += counters.OutOctets;
+            signature = signature * 31 + counters.InterfaceIndex + 1;
+            return true;
+        };
         const MIB_IF_ROW2* bestRow = nullptr;
+        bool haveHardware = false, complete = true;
         for (ULONG i = 0; i < table->NumEntries; ++i) {
             const MIB_IF_ROW2& row = table->Table[i];
-            if (haveBest && row.InterfaceIndex == best) bestRow = &row;
             if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.OperStatus != IfOperStatusUp) continue;
+            if (haveBest && row.InterfaceIndex == best) {
+                bestRow = &row;
+                data.adapter = row.Alias;
+                if (row.ReceiveLinkSpeed != UINT64_MAX) data.linkBps = row.ReceiveLinkSpeed;
+            }
+            if (!data.vpn && IsVpn(row)) data.vpn = true;
             if (!row.InterfaceAndOperStatusFlags.HardwareInterface || row.InterfaceAndOperStatusFlags.FilterInterface) {
                 continue;
             }
-            in += row.InOctets;
-            out += row.OutOctets;
-            signature = signature * 31 + row.InterfaceIndex + 1;
-            have = true;
+            haveHardware = true;
+            if (complete) complete = addCounters(row);
         }
-        if (!have && bestRow) {
-            in = bestRow->InOctets;
-            out = bestRow->OutOctets;
-            signature = bestRow->InterfaceIndex + 1;
-            have = true;
-        }
+        // A disappearing adapter invalidates this delta, not a reason to switch to VPN counters.
+        have = haveHardware ? complete : bestRow && addCounters(*bestRow);
         FreeMibTable(table);
     }
     const uint64_t now = GetTickCount64();
 
+    uint64_t received = 0, sent = 0;
     double inRate = 0, outRate = 0;
     if (have) {
         // A different set of adapters means the totals are not comparable: start over.
         if (primed_ && signature == signature_ && now > lastTick_ && in >= lastIn_ && out >= lastOut_) {
             const double seconds = (double)(now - lastTick_) / 1000.0;
-            inRate = (double)(in - lastIn_) / seconds;
-            outRate = (double)(out - lastOut_) / seconds;
+            received = in - lastIn_;
+            sent = out - lastOut_;
+            inRate = (double)received / seconds;
+            outRate = (double)sent / seconds;
         }
         signature_ = signature;
         lastIn_ = in;
@@ -448,6 +566,9 @@ void NetMon::Sample(NetData& data, size_t historyLength) {
     } else {
         primed_ = false;
     }
+
+    const int64_t wall = _time64(nullptr);
+    data.today.Update(LocalMidnight(LocalTm(wall)), wall, connectivity == 2, received, sent);
 
     // Smooth the readout a little: average of the last three samples.
     auto smooth = [](std::deque<double>& recent, double value) {
@@ -467,51 +588,3 @@ void NetMon::Sample(NetData& data, size_t historyLength) {
     data.valid = true;
 }
 
-void NetMon::RefreshAddress(NetData& data) {
-    data.lanIp.clear();
-    DWORD index = 0;
-    const bool haveRoute = GetBestInterface(0x08080808, &index) == NO_ERROR;
-
-    if (haveRoute) {
-        ULONG size = 16 * 1024;
-        std::vector<BYTE> buffer(size);
-        const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-        ULONG rc = GetAdaptersAddresses(AF_INET, flags, nullptr,
-                                        reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
-        if (rc == ERROR_BUFFER_OVERFLOW) {
-            buffer.resize(size);
-            rc = GetAdaptersAddresses(AF_INET, flags, nullptr,
-                                      reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
-        }
-        if (rc == NO_ERROR) {
-            for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a; a = a->Next) {
-                if (a->IfIndex != index) continue;
-                for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
-                    if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
-                    const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
-                    const BYTE* b = reinterpret_cast<const BYTE*>(&sin->sin_addr);
-                    data.lanIp = Fmt(L"%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-                    break;
-                }
-                break;
-            }
-        }
-    }
-
-    NL_NETWORK_CONNECTIVITY_HINT hint{};
-    if (GetNetworkConnectivityHint(&hint) == NO_ERROR) {
-        switch (hint.ConnectivityLevel) {
-        case NetworkConnectivityLevelHintNone:
-            data.connectivity = 0;
-            break;
-        case NetworkConnectivityLevelHintLocalAccess:
-            data.connectivity = 1;
-            break;
-        default:
-            data.connectivity = data.lanIp.empty() ? 0 : 2;
-            break;
-        }
-    } else {
-        data.connectivity = data.lanIp.empty() ? 0 : 2;
-    }
-}

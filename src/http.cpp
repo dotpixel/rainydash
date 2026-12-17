@@ -20,7 +20,7 @@ const size_t kMaxBody = 64 * 1024 * 1024;
 
 }  // namespace
 
-HttpResult HttpGet(const std::wstring& url, unsigned timeoutMs) {
+static HttpResult Request(const std::wstring& url, unsigned timeoutMs, bool statusOnly) {
     HttpResult result;
     auto fail = [&](const wchar_t* what) {
         result.error = Fmt(L"%s (error %lu)", what, GetLastError());
@@ -46,9 +46,12 @@ HttpResult HttpGet(const std::wstring& url, unsigned timeoutMs) {
                                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                WINHTTP_NO_PROXY_BYPASS, 0)};
     if (!session) return fail(L"WinHttpOpen");
-    WinHttpSetTimeouts(session, 8000, 8000, (int)timeoutMs, (int)timeoutMs);
-    DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
-    WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+    const int connectMs = statusOnly ? (int)timeoutMs : 8000;
+    WinHttpSetTimeouts(session, connectMs, connectMs, (int)timeoutMs, (int)timeoutMs);
+    if (!statusOnly) {
+        DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof(decompression));
+    }
 
     Handle connection{WinHttpConnect(session, host, uc.nPort, 0)};
     if (!connection) return fail(L"connect");
@@ -57,6 +60,11 @@ HttpResult HttpGet(const std::wstring& url, unsigned timeoutMs) {
     Handle request{WinHttpOpenRequest(connection, L"GET", object.c_str(), nullptr, WINHTTP_NO_REFERER,
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, flags)};
     if (!request) return fail(L"open request");
+    if (statusOnly) {
+        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)))
+            return fail(L"redirect policy");
+    }
 
     if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request, nullptr)) {
@@ -67,6 +75,7 @@ HttpResult HttpGet(const std::wstring& url, unsigned timeoutMs) {
     WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
     result.status = status;
+    if (statusOnly) return result;
 
     for (;;) {
         DWORD available = 0;
@@ -88,3 +97,7 @@ HttpResult HttpGet(const std::wstring& url, unsigned timeoutMs) {
     if (!result.ok) result.error = Fmt(L"HTTP %lu", status);
     return result;
 }
+
+HttpResult HttpGet(const std::wstring& url, unsigned timeoutMs) { return Request(url, timeoutMs, false); }
+
+unsigned HttpStatus(const std::wstring& url) { return Request(url, 2500, true).status; }

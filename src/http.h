@@ -10,3 +10,5 @@ struct HttpResult {
 
 // Blocking GET over WinHTTP (system proxy settings, TLS, redirects, gzip).
 HttpResult HttpGet(const std::wstring& url, unsigned timeoutMs = 15000);
+// GET a health endpoint without following redirects or downloading the body. Zero on error.
+unsigned HttpStatus(const std::wstring& url);
