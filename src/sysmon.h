@@ -8,6 +8,7 @@
 struct ProcEntry {
     std::wstring name;
     double value = 0;  // percent for CPU/GPU, bytes for RAM
+    unsigned instances = 1;
 };
 
 struct DiskInfo {
@@ -15,6 +16,7 @@ struct DiskInfo {
     std::wstring drive;  // "C:"
     double usedPercent = 0;
     bool ok = false;
+    uint64_t freeBytes = 0;
 };
 
 struct SysData {
@@ -23,6 +25,7 @@ struct SysData {
     double self = 0;  // CPU used by this process, percent
     double gpu = 0;   // busiest GPU engine, percent
     double ram = 0;   // physical memory in use, percent
+    uint64_t vramUsed = 0, vramTotal = 0;  // dedicated bytes; zero total = unavailable
     uint64_t selfMemory = 0;  // private working set of this process, bytes
     std::vector<DiskInfo> disks;
     bool valid = false;
@@ -45,7 +48,7 @@ struct NetData {
 // counters, so use it from a single thread.
 class SysMon {
 public:
-    SysMon();
+    explicit SysMon(bool needVram);
     ~SysMon();
     SysMon(const SysMon&) = delete;
     SysMon& operator=(const SysMon&) = delete;
@@ -56,7 +59,8 @@ public:
     // GPU utilisation comes from the "GPU Engine" performance counters.
     void CollectGpu();
     double GpuTotal() const;
-    void SampleProcesses(int topN, ProcData& out);
+    void ReadVram(uint64_t& used, uint64_t& total) const;
+    void SampleProcesses(int count, int gpuCount, ProcData& out);
 
     // `customName` replaces the volume label.
     static DiskInfo QueryDisk(const std::wstring& drive, const std::wstring& customName);

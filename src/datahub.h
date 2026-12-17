@@ -13,7 +13,7 @@
 // Posted to the notify window when a snapshot changes; wParam is a DataKind.
 constexpr UINT WM_APP_DATA = WM_APP + 10;
 
-enum DataKind : int { kDataSystem = 1, kDataProcesses = 2, kDataNetwork = 3, kDataEvents = 4 };
+enum DataKind : int { kDataSystem = 1, kDataProcesses = 2, kDataNetwork = 3, kDataEvents = 4, kDataCalendar = 5 };
 
 struct EventsData {
     std::wstring title;
@@ -21,17 +21,23 @@ struct EventsData {
     std::vector<Occurrence> today;  // everything overlapping the current local day
     std::wstring message;  // shown instead of the title while there is no data
     bool loaded = false;
+    bool refreshFailed = false;  // a previously loaded feed can still be displayed
 };
 
 struct HubSettings {
     bool needSystem = true, needProcesses = true, needNetwork = true, needEvents = true;
     // Serve made-up data instead of sampling the machine (screenshots, design work).
     bool demo = false;
+    bool showVram = true;
+    double activePercent = 50;
+    bool needCalendar = true;
 
-    int systemIntervalMs = 1500;
-    int processIntervalMs = 5000;
-    int networkIntervalMs = 2500;
+    static constexpr int kSamplingIntervalMs = 2500;
+    int systemIntervalMs = kSamplingIntervalMs;
+    int processIntervalMs = kSamplingIntervalMs;
+    int networkIntervalMs = kSamplingIntervalMs;
     int topProcesses = 5;
+    int topGpuProcesses = 3;
     int netHistory = 65;
 
     std::wstring cpuName;
@@ -64,6 +70,7 @@ public:
     ProcData Procs();
     NetData Net();
     EventsData Events();
+    CalendarLoad Calendar();
 
 private:
     void FillDemo();
@@ -83,4 +90,5 @@ private:
     NetData net_;
     std::wstring wanIp_;
     EventsData events_;
+    CalendarLoad calendar_;
 };

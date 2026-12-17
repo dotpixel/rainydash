@@ -14,11 +14,15 @@ public:
     explicit NetworkWidget(App& app) : Widget(app, L"network") {}
 
     void OnData(int kind) override {
-        if (kind == kDataNetwork) Invalidate();
+        if (kind != kDataNetwork) return;
+        data_ = app_.Hub().Net();
+        if (data_.valid) UpdateRecovery(data_.connectivity != 2);
+        Invalidate();
     }
 
 protected:
     void LoadConfig() override {
+        data_ = app_.Hub().Net();
         const Kit& k = app_.K();
         label_ = k.Font(13, DWRITE_FONT_WEIGHT_NORMAL, 0.14f);
         rate_ = k.Mono(15);
@@ -30,11 +34,19 @@ protected:
 
     void Draw(Gfx& g) override {
         const Kit& k = app_.K();
-        const NetData data = app_.Hub().Net();
-        const wchar_t* state = data.connectivity == 0 ? L"OFFLINE" : (data.connectivity == 1 ? L"NO INTERNET" : L"ONLINE");
+        const auto& data = data_;
+        const wchar_t* state = L"CHECKING";
+        const Color* color = nullptr;
+        if (data.valid && data.connectivity != 2) {
+            state = data.connectivity == 0 ? L"OFFLINE" : L"NO INTERNET";
+            color = &k.T().warn;
+        } else if (data.valid) {
+            state = Recovered() ? L"RECONNECTED" : L"ONLINE";
+            if (Recovered()) color = &k.T().success;
+        }
 
         k.Panel(g, kWidth, kHeight);
-        k.Header(g, kWidth, L"NET", state, FormatSeconds(app_.Settings().networkIntervalMs));
+        k.Header(g, kWidth, L"NET", state, FormatSeconds(app_.Settings().networkIntervalMs), color);
 
         float y = Kit::kBodyTop;
         Rate(g, y, L"DN", data.inRate, data.inHist, data.valid, k.T().accent);
@@ -74,6 +86,7 @@ private:
         y += 19;
     }
 
+    NetData data_;
     TextStyle label_, rate_, addressLabel_, address_;
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 #include "gfx.h"
 
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -13,6 +14,8 @@ struct Theme {
     Color panel = Rgb(9, 6, 20, 158);
     Color border = Rgb(255, 255, 255, 33);
     Color warn = Rgb(255, 107, 94);
+    Color active = Rgb(113, 201, 255);
+    Color success = Rgb(115, 222, 164);
     Color ink = Rgb(18, 10, 30);  // text on top of the accent color
     std::wstring font = L"Bahnschrift";
     std::wstring mono = L"Cascadia Mono";
@@ -40,7 +43,8 @@ public:
     // Background, border and accent corner brackets of a w x h panel at the origin.
     void Panel(Gfx& g, float w, float h) const;
     // "[TAG] TITLE ........ right" in the top row of a panel.
-    void Header(Gfx& g, float w, std::wstring_view tag, std::wstring_view title, std::wstring_view right) const;
+    void Header(Gfx& g, float w, std::wstring_view tag, std::wstring_view title, std::wstring_view right,
+                const Color* titleColor = nullptr) const;
     // Accent box with dark text, vertically centered in a row; returns its width.
     float Tag(Gfx& g, float x, float rowTop, float rowHeight, std::wstring_view text, const TextStyle& style,
               float padX = 5) const;
@@ -51,6 +55,8 @@ public:
              const Color& fill) const;
     // How many of `count` blocks a 0-100 value lights up (any non-zero value shows one).
     static int Blocks(double percent, int count);
+    // Fixed 0–100 scale; negative samples are gaps.
+    void Trend(Gfx& g, float x, float y, float w, float h, std::span<const float> samples) const;
 
     TextStyle tag, title, note, sub;
 

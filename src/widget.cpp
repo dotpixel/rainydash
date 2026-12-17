@@ -9,6 +9,7 @@
 
 namespace {
 const wchar_t kWidgetClass[] = L"RainydashWidget";
+constexpr UINT_PTR kRecoveryTimer = 1;
 const UINT kNoMoveSize = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
 }  // namespace
 
@@ -63,6 +64,17 @@ SIZE Widget::PixelSize() const {
 
 void Widget::Invalidate() {
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void Widget::UpdateRecovery(bool failed) {
+    if (failed == failed_) return;
+    failed_ = failed;
+    if (failed) {
+        if (recovered_) KillTimer(hwnd_, kRecoveryTimer);
+        recovered_ = false;
+    } else {
+        recovered_ = SetTimer(hwnd_, kRecoveryTimer, 5000, nullptr) != 0;
+    }
 }
 
 void Widget::Reposition() {
@@ -172,6 +184,15 @@ LRESULT Widget::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         Render();
         ValidateRect(hwnd_, nullptr);
         return 0;
+
+    case WM_TIMER:
+        if (wp == kRecoveryTimer) {
+            KillTimer(hwnd_, kRecoveryTimer);
+            recovered_ = false;
+            Invalidate();
+            return 0;
+        }
+        break;
 
     case WM_ERASEBKGND:
         return 1;

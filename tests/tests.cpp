@@ -44,6 +44,36 @@ void TestCivil() {
     CHECK(DaysInMonth(2024, 2) == 29 && DaysInMonth(2026, 2) == 28);
 }
 
+void TestMeetingLoad() {
+    const int64_t day = DaysFromCivil(2026, 12, 31);
+    auto local = [](int d, int h) {
+        tm t{};
+        t.tm_year = 126;
+        t.tm_mon = 11;
+        t.tm_mday = d;
+        t.tm_hour = h;
+        t.tm_isdst = -1;
+        return (int64_t)_mktime64(&t);
+    };
+    const auto load = MeetingLoad(day, {
+        {L"Previous", local(30, 23), local(31, 1)},
+        {L"Holiday", local(31, 0), local(32, 0), true},
+        {L"First", local(31, 9), local(31, 11)},
+        {L"Nested", local(31, 9), local(31, 10)},
+        {L"Overlap", local(31, 10), local(31, 12)},
+        {L"Point", local(31, 14), local(31, 14)},
+        {L"Late", local(31, 23), local(32, 1)},
+        {L"Overnight", local(31, 23), local(33, 2)},
+        {L"Ends at midnight", local(33, 22), local(34, 0)},
+    });
+    CHECK(load.Busy(day - 1) == 0);
+    CHECK(load.Busy(day) == 5 * 3600);
+    CHECK(load.Busy(day + 1) == 24 * 3600);
+    CHECK(load.Busy(day + 2) == 4 * 3600);
+    CHECK(load.Busy(day + 3) == 0);
+    CHECK(load.Busy(day + 43) == 0);
+}
+
 void TestSingleAndTitle() {
     ICalFeed feed;
     CHECK(feed.Parse(Calendar(Event("UID:a\r\nSUMMARY:Planning\\, part 1\r\nDTSTART:20260105T090000Z\r\n"
@@ -253,6 +283,7 @@ void TestIsoWeek() {
 
 int main() {
     TestCivil();
+    TestMeetingLoad();
     TestSingleAndTitle();
     TestFolding();
     TestWeeklyWithExceptions();

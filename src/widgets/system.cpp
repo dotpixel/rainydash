@@ -3,19 +3,25 @@
 #include "widgets.h"
 
 #include <algorithm>
+#include <array>
 
 namespace {
 
-const float kWidth = 288, kRow = 40;
+const float kWidth = 288;
+constexpr float kLabelHeight = 19, kBarHeight = 7, kRowGap = 8;
+constexpr float kRowPitch = kLabelHeight + kBarHeight + kRowGap;
+constexpr float kFooterGap = 10, kFooterHeight = 20;
 const int kBlocks = 37;  // 37 blocks of 5 + 2 span the 260 wide panel body
+const double kGB = 1024.0 * 1024 * 1024;
 
-// Load of CPU, GPU and memory plus disk usage, all as segmented bars.
 class SystemWidget : public Widget {
 public:
     explicit SystemWidget(App& app) : Widget(app, L"system") {}
 
     void OnData(int kind) override {
-        if (kind == kDataSystem) Invalidate();
+        if (kind != kDataSystem) return;
+        Update();
+        Invalidate();
     }
 
 protected:
@@ -28,74 +34,109 @@ protected:
         footer_ = k.Font(12, DWRITE_FONT_WEIGHT_NORMAL, 0.1f);
         footerValue_ = k.Mono(11.5f);
         showSelf_ = cfg.Bool(section_, L"show_self", true);
+        showHistory_ = cfg.Bool(section_, L"show_history", true);
+        showVram_ = app_.Settings().showVram;
         warnAt_ = cfg.Num(section_, L"warn_percent", 80);
-        disks_ = (int)app_.Settings().drives.size();
+        for (const auto& drive : app_.Settings().drives) {
+            const auto key = Fmt(L"disk_%c_warn_free_gb", drive[0]);
+            freeLimits_.push_back(cfg.Num(section_, key, -1) * kGB);
+        }
+        cpu_.fill(-1);
+        gpu_.fill(-1);
+        Update();
     }
 
     D2D1_SIZE_F DesignSize() const override {
-        float height = Kit::kBodyTop + 3 * kRow;
-        if (disks_ > 0) height += Kit::kSubHeight + disks_ * kRow;
-        if (showSelf_) height += 30;
-        return D2D1::SizeF(kWidth, height + Kit::kPad);
+        const size_t rows = (showVram_ ? 4 : 3) + freeLimits_.size();
+        float height = Kit::kBodyTop + (float)rows * kRowPitch + Kit::kPad;
+        if (!freeLimits_.empty()) height += Kit::kSubHeight + kRowGap;
+        if (showSelf_) height += kFooterGap + kFooterHeight;
+        return D2D1::SizeF(kWidth, height);
     }
 
     void Draw(Gfx& g) override {
         const Kit& k = app_.K();
-        const SysData data = app_.Hub().Sys();
         const float left = Kit::kPad, right = kWidth - Kit::kPad;
-
+        const auto& d = data_;
         k.Panel(g, kWidth, DesignSize().height);
-        k.Header(g, kWidth, L"SYS", ToUpper(data.cpuName), FormatSeconds(app_.Settings().systemIntervalMs));
+        k.Header(g, kWidth, L"SYS", ToUpper(d.cpuName), FormatSeconds(app_.Settings().systemIntervalMs));
 
         float y = Kit::kBodyTop;
-        Row(g, y, L"CPU", L"", data.cpu, data.valid);
-        Row(g, y, L"GPU", L"", data.gpu, data.valid);
-        Row(g, y, L"RAM", L"", data.ram, data.valid);
+        auto load = [&](const wchar_t* label, double value, std::span<const float> trend) {
+            const bool busy = d.valid && value >= app_.Settings().activePercent;
+            Row(g, y, label, L"", d.valid ? Fmt(L"%.1f%%", value) : L"--", value, busy ? &k.T().active : nullptr);
+            if (showHistory_) k.Trend(g, left + 68, y + 2, 110, 14, trend);
+            y += kRowPitch;
+        };
+        load(L"CPU", d.cpu, cpu_);
+        load(L"GPU", d.gpu, gpu_);
+        if (showVram_) {
+            const double percent = d.vramTotal ? 100.0 * d.vramUsed / d.vramTotal : 0;
+            Row(g, y, L"VRAM", L"", d.vramTotal ? Fmt(L"%.1f / %.1f GB", d.vramUsed / kGB, d.vramTotal / kGB) : L"--",
+                percent, d.vramTotal && percent >= warnAt_ ? &k.T().warn : nullptr);
+            y += kRowPitch;
+        }
+        Row(g, y, L"RAM", L"", d.valid ? Fmt(L"%.1f%%", d.ram) : L"--", d.ram,
+            d.valid && d.ram >= warnAt_ ? &k.T().warn : nullptr);
+        y += kRowPitch;
 
-        if (disks_ > 0) {
+        const auto& drives = app_.Settings().drives;
+        if (!drives.empty()) {
             k.Sub(g, left, y, right - left, L"STORAGE");
-            y += Kit::kSubHeight;
-            const auto& drives = app_.Settings().drives;
-            for (size_t i = 0; i < drives.size(); ++i) {
-                if (i < data.disks.size()) {
-                    Row(g, y, ToUpper(data.disks[i].name), drives[i], data.disks[i].usedPercent, data.disks[i].ok);
-                } else {
-                    Row(g, y, L"DISK", drives[i], 0, false);
+            y += Kit::kSubHeight + kRowGap;
+            for (size_t i = 0; i < drives.size(); ++i, y += kRowPitch) {
+                if (i >= d.disks.size() || !d.disks[i].ok) {
+                    Row(g, y, L"DISK", drives[i], L"--", 0, nullptr);
+                    continue;
                 }
+                const auto& disk = d.disks[i];
+                const bool hot = freeLimits_[i] >= 0 ? disk.freeBytes <= freeLimits_[i] : disk.usedPercent >= warnAt_;
+                Row(g, y, ToUpper(disk.name), drives[i], FormatBytesShort((double)disk.freeBytes) + L" FREE",
+                    disk.usedPercent, hot ? &k.T().warn : nullptr);
             }
         }
 
         if (showSelf_) {
-            y += 10;
-            g.TextRow(L"RAINYDASH", footer_, left, y, 20, k.Dim(0.5f));
-            const std::wstring self = data.valid ? Fmt(L"%.1f%% · ", data.self) + FormatBytesShort((double)data.selfMemory)
-                                                 : std::wstring(L"--");
-            g.TextRow(self, footerValue_, right, y, 20, k.Dim(0.5f), HAlign::Right);
+            g.HLine(left, right, y + 1, k.Dim(0.14f));
+            y += kFooterGap;
+            g.TextRow(L"RAINYDASH", footer_, left, y, kFooterHeight, k.Dim(0.5f));
+            const std::wstring self = d.valid ? Fmt(L"%.1f%% · ", d.self) + FormatBytesShort((double)d.selfMemory)
+                                              : std::wstring(L"--");
+            g.TextRow(self, footerValue_, right, y, kFooterHeight, k.Dim(0.5f), HAlign::Right);
         }
     }
 
 private:
-    void Row(Gfx& g, float& y, const std::wstring& label, const std::wstring& suffix, double percent, bool valid) {
+    void Update() {
+        data_ = app_.Hub().Sys();
+        if (!showHistory_ || !data_.valid) return;
+        std::shift_left(cpu_.begin(), cpu_.end(), 1);
+        std::shift_left(gpu_.begin(), gpu_.end(), 1);
+        cpu_.back() = (float)data_.cpu;
+        gpu_.back() = (float)data_.gpu;
+    }
+
+    void Row(Gfx& g, float y, const std::wstring& label, const std::wstring& suffix, const std::wstring& value,
+             double percent, const Color* highlight) {
         const Kit& k = app_.K();
         const float left = Kit::kPad, right = kWidth - Kit::kPad;
-        const bool hot = valid && percent >= warnAt_;
-        const Color& fill = hot ? k.T().warn : k.T().accent;
-
-        g.TextRow(label, label_, left, y, 21, k.T().text, HAlign::Left, 170);
+        const float maxLabel = right - left - g.TextWidth(value, value_) - g.TextWidth(suffix, small_) - 16;
+        g.TextRow(label, label_, left, y, kLabelHeight, k.T().text, HAlign::Left, maxLabel);
         if (!suffix.empty()) {
-            const float after = std::min(170.0f, g.TextWidth(label, label_) + label_.tracking);
-            g.TextRow(suffix, small_, left + after + 5, y + 1, 21, k.Dim(0.5f));
+            const float after = std::min(maxLabel, g.TextWidth(label, label_) + label_.tracking);
+            g.TextRow(suffix, small_, left + after + 5, y + 1, kLabelHeight, k.Dim(0.5f));
         }
-        g.TextRow(valid ? Fmt(L"%.1f%%", percent) : L"--", value_, right, y, 21, hot ? k.T().warn : k.T().text,
-                  HAlign::Right);
-        k.Seg(g, left, y + 21, kBlocks, valid ? Kit::Blocks(percent, kBlocks) : 0, 5, 2, 8, fill);
-        y += kRow;
+        g.TextRow(value, value_, right, y, kLabelHeight, highlight ? *highlight : k.T().text, HAlign::Right);
+        k.Seg(g, left, y + kLabelHeight, kBlocks, Kit::Blocks(percent, kBlocks), 5, 2, kBarHeight,
+              highlight ? *highlight : k.T().accent);
     }
 
     TextStyle label_, small_, value_, footer_, footerValue_;
-    bool showSelf_ = true;
+    SysData data_;
+    std::array<float, 30> cpu_, gpu_;
+    std::vector<double> freeLimits_;
+    bool showSelf_ = true, showHistory_ = true, showVram_ = true;
     double warnAt_ = 80;
-    int disks_ = 0;
 };
 
 }  // namespace

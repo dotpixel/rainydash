@@ -3,6 +3,8 @@
 
 #include <windows.h>
 
+#include <dxgi.h>
+#include <wrl/client.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <pdh.h>
@@ -41,11 +43,52 @@ struct ProcessInfo {
 
 const NTSTATUS kStatusInfoLengthMismatch = (NTSTATUS)0xC0000004L;
 
-std::vector<ProcEntry> TopN(std::vector<ProcEntry>& all, int n) {
-    const size_t count = std::min(all.size(), (size_t)std::max(0, n));
-    std::partial_sort(all.begin(), all.begin() + (ptrdiff_t)count, all.end(),
-                      [](const ProcEntry& a, const ProcEntry& b) { return a.value > b.value; });
-    return std::vector<ProcEntry>(all.begin(), all.begin() + (ptrdiff_t)count);
+struct ProcessUsage {
+    double cpu = 0, ram = 0, gpu = 0;
+    unsigned instances = 0;
+};
+
+using Processes = std::unordered_map<std::wstring, ProcessUsage>;
+
+void RankProcesses(const Processes& byName, int count, int gpuCount, ProcData& out) {
+    // Reuse one index for all three rankings. Copy only the names that will be displayed.
+    std::vector<const Processes::value_type*> order;
+    order.reserve(byName.size());
+    for (const auto& entry : byName) order.push_back(&entry);
+
+    auto top = [&](double ProcessUsage::*metric, int limit, std::vector<ProcEntry>& rows) {
+        if (!limit) return;
+        const size_t n = std::min(order.size(), (size_t)limit);
+        std::partial_sort(order.begin(), order.begin() + (ptrdiff_t)n, order.end(), [metric](auto a, auto b) {
+            const double x = a->second.*metric, y = b->second.*metric;
+            // Idle processes must not reshuffle with unordered_map iteration order.
+            return x != y ? x > y : a->first < b->first;
+        });
+        rows.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& [name, usage] = *order[i];
+            const double value = usage.*metric;
+            rows.push_back({name, metric == &ProcessUsage::ram ? value : std::min(value, 100.0), usage.instances});
+        }
+    };
+    top(&ProcessUsage::cpu, count, out.cpu);
+    top(&ProcessUsage::ram, count, out.ram);
+    top(&ProcessUsage::gpu, gpuCount, out.gpu);
+}
+
+// Query the hardware adapter, not the WARP device used to draw the widgets.
+DXGI_ADAPTER_DESC1 LargestAdapter() {
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    DXGI_ADAPTER_DESC1 best{};
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return best;
+    for (UINT i = 0;; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(i, &adapter))) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+            desc.DedicatedVideoMemory > best.DedicatedVideoMemory) best = desc;
+    }
+    return best;
 }
 
 void EraseAll(std::wstring& s, const wchar_t* what) {
@@ -72,13 +115,25 @@ struct SysMon::Impl {
     // GPU
     PDH_HQUERY query = nullptr;
     PDH_HCOUNTER counter = nullptr;
+    PDH_HCOUNTER dedicated = nullptr;
+    uint64_t capacity = 0;
+    bool collected = false;
     std::vector<BYTE> pdhBuffer;
     std::unordered_map<DWORD, double> gpuByPid;
     double gpuTotal = 0;
 };
 
-SysMon::SysMon() : impl_(std::make_unique<Impl>()) {
+SysMon::SysMon(bool needVram) : impl_(std::make_unique<Impl>()) {
     if (PdhOpenQueryW(nullptr, 0, &impl_->query) == ERROR_SUCCESS) {
+        if (needVram) {
+            const auto desc = LargestAdapter();
+            if (desc.DedicatedVideoMemory) {
+                const auto path = Fmt(L"\\GPU Adapter Memory(luid_0x%08x_0x%08x_phys_0)\\Dedicated Usage",
+                                      (unsigned)desc.AdapterLuid.HighPart, (unsigned)desc.AdapterLuid.LowPart);
+                if (PdhAddEnglishCounterW(impl_->query, path.c_str(), 0, &impl_->dedicated) == ERROR_SUCCESS)
+                    impl_->capacity = desc.DedicatedVideoMemory;
+            }
+        }
         if (PdhAddEnglishCounterW(impl_->query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &impl_->counter) !=
             ERROR_SUCCESS) {
             impl_->counter = nullptr;
@@ -147,7 +202,8 @@ void SysMon::CollectGpu() {
     Impl& s = *impl_;
     s.gpuByPid.clear();
     s.gpuTotal = 0;
-    if (!s.counter || PdhCollectQueryData(s.query) != ERROR_SUCCESS) return;
+    s.collected = s.query && PdhCollectQueryData(s.query) == ERROR_SUCCESS;
+    if (!s.collected || !s.counter) return;
 
     DWORD size = 0, count = 0;
     PDH_STATUS st = PdhGetFormattedCounterArrayW(s.counter, PDH_FMT_DOUBLE, &size, &count, nullptr);
@@ -188,7 +244,18 @@ void SysMon::CollectGpu() {
 
 double SysMon::GpuTotal() const { return impl_->gpuTotal; }
 
-void SysMon::SampleProcesses(int topN, ProcData& out) {
+void SysMon::ReadVram(uint64_t& used, uint64_t& total) const {
+    used = total = 0;
+    if (!impl_->collected || !impl_->capacity) return;
+    PDH_FMT_COUNTERVALUE value{};
+    if (PdhGetFormattedCounterValue(impl_->dedicated, PDH_FMT_LARGE, nullptr, &value) == ERROR_SUCCESS &&
+        (value.CStatus == PDH_CSTATUS_VALID_DATA || value.CStatus == PDH_CSTATUS_NEW_DATA) && value.largeValue >= 0) {
+        used = (uint64_t)value.largeValue;
+        total = impl_->capacity;
+    }
+}
+
+void SysMon::SampleProcesses(int count, int gpuCount, ProcData& out) {
     Impl& s = *impl_;
     out.cpu.clear();
     out.ram.clear();
@@ -209,17 +276,17 @@ void SysMon::SampleProcesses(int topN, ProcData& out) {
     const uint64_t systemDelta = s.procSystemTime ? systemTime - s.procSystemTime : 0;
     s.procSystemTime = systemTime;
 
-    struct Agg {
-        double cpu = 0, ram = 0, gpu = 0;
-    };
-    std::unordered_map<std::wstring, Agg> byName;
+    Processes byName;
     std::unordered_map<DWORD, Impl::Prev> current;
 
     const BYTE* p = s.buffer.data();
     for (;;) {
         const auto* info = reinterpret_cast<const ProcessInfo*>(p);
         const DWORD pid = (DWORD)(ULONG_PTR)info->UniqueProcessId;
-        if (pid != 0) {  // pid 0 is the idle process
+        const int64_t cpuTime = info->KernelTime.QuadPart + info->UserTime.QuadPart;
+        // The priming pass only needs per-PID counters, not names or rankings.
+        if (pid != 0) current[pid] = Impl::Prev{info->CreateTime.QuadPart, cpuTime};
+        if (pid != 0 && count > 0) {  // pid 0 is the idle process
             std::wstring name;
             if (info->ImageName.Buffer && info->ImageName.Length > 0) {
                 name.assign(info->ImageName.Buffer, info->ImageName.Length / sizeof(wchar_t));
@@ -230,33 +297,25 @@ void SysMon::SampleProcesses(int topN, ProcData& out) {
                 name = L"System";
             }
 
-            const int64_t cpuTime = info->KernelTime.QuadPart + info->UserTime.QuadPart;
-            current[pid] = Impl::Prev{info->CreateTime.QuadPart, cpuTime};
-
-            Agg& agg = byName[name];
+            ProcessUsage& agg = byName[name];
+            ++agg.instances;
             agg.ram += (double)info->WorkingSetPrivateSize.QuadPart;
             const auto prev = s.prevProcs.find(pid);
             if (prev != s.prevProcs.end() && prev->second.createTime == info->CreateTime.QuadPart &&
                 systemDelta > 0 && cpuTime > prev->second.cpuTime) {
                 agg.cpu += 100.0 * (double)(cpuTime - prev->second.cpuTime) / (double)systemDelta;
             }
-            const auto gpu = s.gpuByPid.find(pid);
-            if (gpu != s.gpuByPid.end()) agg.gpu += gpu->second;
+            if (gpuCount > 0) {
+                const auto gpu = s.gpuByPid.find(pid);
+                if (gpu != s.gpuByPid.end()) agg.gpu += gpu->second;
+            }
         }
         if (info->NextEntryOffset == 0) break;
         p += info->NextEntryOffset;
     }
     s.prevProcs = std::move(current);
 
-    std::vector<ProcEntry> cpu, ram, gpu;
-    for (const auto& [name, agg] : byName) {
-        if (agg.cpu >= 0.05) cpu.push_back({name, std::min(agg.cpu, 100.0)});
-        if (agg.ram > 0) ram.push_back({name, agg.ram});
-        if (agg.gpu >= 0.05) gpu.push_back({name, std::min(agg.gpu, 100.0)});
-    }
-    out.cpu = TopN(cpu, topN);
-    out.ram = TopN(ram, topN);
-    out.gpu = TopN(gpu, topN);
+    if (count > 0) RankProcesses(byName, count, gpuCount, out);
     out.valid = true;
 }
 
@@ -266,10 +325,11 @@ DiskInfo SysMon::QueryDisk(const std::wstring& drive, const std::wstring& custom
     const std::wstring root = drive + L"\\";
     const UINT oldMode = SetErrorMode(SEM_FAILCRITICALERRORS);
 
-    ULARGE_INTEGER freeToCaller{}, total{}, freeTotal{};
-    if (GetDiskFreeSpaceExW(root.c_str(), &freeToCaller, &total, &freeTotal) && total.QuadPart > 0) {
+    ULARGE_INTEGER freeToCaller{}, total{};
+    if (GetDiskFreeSpaceExW(root.c_str(), &freeToCaller, &total, nullptr) && total.QuadPart > 0) {
         info.ok = true;
-        info.usedPercent = 100.0 * (double)(total.QuadPart - freeTotal.QuadPart) / (double)total.QuadPart;
+        info.freeBytes = freeToCaller.QuadPart;
+        info.usedPercent = 100.0 * (double)(total.QuadPart - info.freeBytes) / (double)total.QuadPart;
     }
     if (!customName.empty()) {
         info.name = customName;

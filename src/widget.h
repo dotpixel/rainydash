@@ -34,6 +34,10 @@ protected:
     virtual void OnClick() {}
     virtual void OnMiddleClick() {}
 
+    // Call on a confirmed source status, not on startup or while loading.
+    void UpdateRecovery(bool failed);
+    bool Recovered() const { return recovered_; }
+
     App& app_;
     const std::wstring section_;
 
@@ -49,6 +53,7 @@ private:
     UINT dpi_ = 96;
     float scale_ = 1.0f;
     bool raised_ = false;
+    bool failed_ = false, recovered_ = false;
 
     bool pressed_ = false;
     bool dragging_ = false;

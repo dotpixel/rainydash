@@ -13,6 +13,8 @@ void Kit::Load(const Config& cfg, Gfx& g) {
     t.panel = cfg.Color(L"theme", L"panel", t.panel);
     t.border = cfg.Color(L"theme", L"border", t.border);
     t.warn = cfg.Color(L"theme", L"warn", t.warn);
+    t.active = cfg.Color(L"theme", L"active", t.active);
+    t.success = cfg.Color(L"theme", L"success", t.success);
     t.ink = cfg.Color(L"theme", L"ink", t.ink);
     t.font = cfg.Str(L"theme", L"font", t.font);
     t.mono = cfg.Str(L"theme", L"font_mono", t.mono);
@@ -60,12 +62,12 @@ float Kit::Tag(Gfx& g, float x, float rowTop, float rowHeight, std::wstring_view
 }
 
 void Kit::Header(Gfx& g, float w, std::wstring_view tagText, std::wstring_view titleText,
-                 std::wstring_view right) const {
+                 std::wstring_view right, const Color* titleColor) const {
     const float top = kPad, height = 20;
     float x = kPad + Tag(g, kPad, top, height, tagText, tag) + 9;
     const float rightWidth = g.TextWidth(right, note);
     g.TextRow(right, note, w - kPad, top, height, Dim(0.45f), HAlign::Right);
-    g.TextRow(titleText, title, x, top, height, theme_.text, HAlign::Left,
+    g.TextRow(titleText, title, x, top, height, titleColor ? *titleColor : theme_.text, HAlign::Left,
               std::max(10.0f, w - kPad - x - rightWidth - 10));
 }
 
@@ -80,6 +82,17 @@ void Kit::Seg(Gfx& g, float x, float y, int count, int filled, float blockWidth,
     const Color track = Dim(0.15f);
     for (int i = 0; i < count; ++i) {
         g.FillRect(x + i * (blockWidth + gap), y, blockWidth, height, i < filled ? fill : track);
+    }
+}
+
+void Kit::Trend(Gfx& g, float x, float y, float w, float h, std::span<const float> samples) const {
+    const float step = w / (float)samples.size();
+    for (float value : samples) {
+        if (value >= 0) {
+            const float height = std::max(1.0f, h * value / 100);
+            g.FillRect(x, y + h - height, step - 1, height, Dim(0.8f));
+        }
+        x += step;
     }
 }
 

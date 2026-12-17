@@ -52,6 +52,9 @@ fonts_dir =
 ; How widgets are drawn: software = on the CPU (less memory and load for
 ; infrequent updates), gpu = on the graphics card. Takes effect after a restart.
 renderer = software
+; Shared sampling interval for System, Processes and Network (500-600000 ms).
+; Set interval_ms in an individual widget section to override it.
+sampling_interval_ms = 2500
 
 [theme]
 ; Accent color: labels, bar fill, panel corners
@@ -61,8 +64,12 @@ text = 255,255,255
 ; Panel background and border
 panel = 9,6,20,158
 border = 255,255,255,33
-; Bar and value color once a reading is above its threshold
+; Resource pressure, lost connection or calendar refresh failure
 warn = 255,107,94
+; Busy CPU/GPU and calendar loading
+active = 113,201,255
+; Five seconds after a lost connection or calendar feed recovers
+success = 115,222,164
 ; Text color on top of the accent color
 ink = 18,10,30
 ; Label font (its condensed faces are used) and the monospaced font for numbers
@@ -89,6 +96,8 @@ y = 32
 scale = 1.0
 ; monday or sunday
 week_start = monday
+; month or week; click the calendar to switch views
+view = month
 
 [processes]
 enabled = 1
@@ -96,10 +105,12 @@ monitor = 0
 x = 32
 y = 266
 scale = 1.0
-; Rows in the CPU and MEM lists, and in the GPU list
+; CPU and MEM rows (1-20), including idle processes
 count = 5
+; GPU rows (0 to count; 0 hides the list)
 gpu_count = 3
-interval_ms = 5000
+; CPU bars: absolute = whole CPU, relative = leader, history = last 12 samples
+cpu_style = absolute
 
 [system]
 enabled = 1
@@ -107,15 +118,21 @@ monitor = 0
 x = 960
 y = 32
 scale = 1.0
-interval_ms = 1500
 ; CPU name; empty = detect automatically
 cpu_name =
 ; auto = all fixed drives, or a list: C:, D:, E:
 drives = auto
 ; Your own drive names instead of the volume label: label_<letter> = text
 ;label_c = System
-; Percentage from which a bar turns to the warning color
+; CPU/GPU activity threshold for System and individual entries in Processes
+active_percent = 50
+; Warning threshold for RAM, VRAM and disk usage
 warn_percent = 80
+; Override warn_percent for a drive: warn when this much space or less is free
+;disk_d_warn_free_gb = 150
+; Show 30-sample CPU/GPU trends and dedicated video memory
+show_history = 1
+show_vram = 1
 ; Show how much CPU and memory rainydash itself uses
 show_self = 1
 
@@ -125,7 +142,6 @@ monitor = 0
 x = 960
 y = 448
 scale = 1.0
-interval_ms = 2500
 ; Service that returns your public IP address as plain text.
 ; Leave empty to make no such request.
 wan_url = https://checkip.amazonaws.com/
@@ -328,14 +344,21 @@ std::wstring App::FontsDir() const {
 HubSettings App::BuildSettings() const {
     HubSettings s;
     s.needSystem = cfg_.Bool(L"system", L"enabled", true);
+    s.showVram = cfg_.Bool(L"system", L"show_vram", true);
+    s.activePercent = std::clamp(cfg_.Num(L"system", L"active_percent", 50), 1.0, 100.0);
     s.needProcesses = cfg_.Bool(L"processes", L"enabled", true);
     s.needNetwork = cfg_.Bool(L"network", L"enabled", true);
     s.needEvents = cfg_.Bool(L"events", L"enabled", true);
+    s.needCalendar = s.needEvents && cfg_.Bool(L"calendar", L"enabled", true);
 
-    s.systemIntervalMs = std::clamp(cfg_.Int(L"system", L"interval_ms", 1500), 250, 600000);
-    s.processIntervalMs = std::clamp(cfg_.Int(L"processes", L"interval_ms", 5000), 500, 600000);
-    s.networkIntervalMs = std::clamp(cfg_.Int(L"network", L"interval_ms", 2500), 250, 600000);
+    // Keep the shared interval within the range supported by all three samplers.
+    const int sampling = std::clamp(cfg_.Int(L"general", L"sampling_interval_ms", HubSettings::kSamplingIntervalMs),
+                                    500, 600000);
+    s.systemIntervalMs = std::clamp(cfg_.Int(L"system", L"interval_ms", sampling), 250, 600000);
+    s.processIntervalMs = std::clamp(cfg_.Int(L"processes", L"interval_ms", sampling), 500, 600000);
+    s.networkIntervalMs = std::clamp(cfg_.Int(L"network", L"interval_ms", sampling), 250, 600000);
     s.topProcesses = std::clamp(cfg_.Int(L"processes", L"count", 5), 1, 20);
+    s.topGpuProcesses = std::clamp(cfg_.Int(L"processes", L"gpu_count", 3), 0, s.topProcesses);
 
     s.cpuName = cfg_.Str(L"system", L"cpu_name");
     if (s.cpuName.empty()) s.cpuName = SysMon::CpuName();
@@ -605,36 +628,44 @@ LRESULT App::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // Writes one sample of every data source to a text file and exits ("--dump <file>").
 int App::Dump(const std::wstring& path) {
     const HubSettings s = BuildSettings();
-    std::wstring out;
+    std::wstring out = Fmt(L"sampling (ms): system=%d processes=%d network=%d\r\n", s.systemIntervalMs,
+                           s.processIntervalMs, s.networkIntervalMs);
 
-    SysMon mon;
+    SysMon mon(s.showVram);
     NetMon net;
     NetData nd;
     ProcData pd;
     double cpu = 0, self = 0;
     mon.SampleCpu(cpu, self);
-    mon.SampleProcesses(s.topProcesses, pd);
+    mon.SampleProcesses(0, 0, pd);
     net.Sample(nd, 200);
     Sleep(1500);
     mon.SampleCpu(cpu, self);
     mon.CollectGpu();
-    mon.SampleProcesses(s.topProcesses, pd);
+    mon.SampleProcesses(s.topProcesses, s.topGpuProcesses, pd);
     net.Sample(nd, 200);
     net.RefreshAddress(nd);
 
     out += Fmt(L"cpu name: %s\r\ncpu %.1f%%  self %.1f%%  gpu %.1f%%  ram %.1f%%\r\n", s.cpuName.c_str(), cpu, self,
                mon.GpuTotal(), SysMon::RamPercent());
+    if (s.showVram) {
+        uint64_t used, total;
+        mon.ReadVram(used, total);
+        out += total ? Fmt(L"vram %llu / %llu bytes\r\n", used, total) : L"vram unavailable\r\n";
+    }
     for (const std::wstring& drive : s.drives) {
         const auto label = s.labels.find(drive);
         const DiskInfo d = SysMon::QueryDisk(drive, label == s.labels.end() ? L"" : label->second);
-        out += Fmt(L"disk %s %s: %.1f%% ok=%d\r\n", d.name.c_str(), d.drive.c_str(), d.usedPercent, d.ok ? 1 : 0);
+        out += Fmt(L"disk %s %s: %.1f%% ok=%d free=%llu bytes\r\n", d.name.c_str(), d.drive.c_str(), d.usedPercent,
+                   d.ok ? 1 : 0, d.freeBytes);
     }
     out += L"top cpu:\r\n";
-    for (const ProcEntry& p : pd.cpu) out += Fmt(L"  %s  %.1f%%\r\n", p.name.c_str(), p.value);
+    for (const ProcEntry& p : pd.cpu) out += Fmt(L"  %s ×%u  %.1f%%\r\n", p.name.c_str(), p.instances, p.value);
     out += L"top ram:\r\n";
-    for (const ProcEntry& p : pd.ram) out += Fmt(L"  %s  %s\r\n", p.name.c_str(), FormatBytes(p.value).c_str());
+    for (const ProcEntry& p : pd.ram)
+        out += Fmt(L"  %s ×%u  %s\r\n", p.name.c_str(), p.instances, FormatBytes(p.value).c_str());
     out += L"top gpu:\r\n";
-    for (const ProcEntry& p : pd.gpu) out += Fmt(L"  %s  %.1f%%\r\n", p.name.c_str(), p.value);
+    for (const ProcEntry& p : pd.gpu) out += Fmt(L"  %s ×%u  %.1f%%\r\n", p.name.c_str(), p.instances, p.value);
     out += Fmt(L"net: in %s/s  out %s/s  lan %s  connectivity %d\r\n", FormatBytes(nd.inRate).c_str(),
                FormatBytes(nd.outRate).c_str(), nd.lanIp.c_str(), nd.connectivity);
     out += NetMon::Describe();

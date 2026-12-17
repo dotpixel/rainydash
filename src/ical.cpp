@@ -668,6 +668,32 @@ void ICalFeed::Impl::Expand(const Event& ev, int64_t from, int64_t to, std::vect
     }
 }
 
+CalendarLoad MeetingLoad(int64_t firstDay, const std::vector<Occurrence>& events) {
+    CalendarLoad result{firstDay};
+    tm date{};
+    CivilFromDays(firstDay, date.tm_year, date.tm_mon, date.tm_mday);
+    date.tm_year -= 1900;
+    --date.tm_mon;
+    int64_t start = LocalMidnight(date);
+    size_t next = 0;
+    // A single cursor merges overlaps, including meetings spanning several days.
+    int64_t coveredUntil = start;
+    for (int& seconds : result.seconds) {
+        ++date.tm_mday;
+        const int64_t end = LocalMidnight(date);
+        seconds = (int)(std::min(end, coveredUntil) - start);
+        while (next < events.size() && events[next].start < end) {
+            const auto& item = events[next++];
+            if (item.allDay || item.end <= item.start || item.end <= coveredUntil) continue;
+            if (coveredUntil < end) seconds += (int)(std::min(end, item.end) - std::max(coveredUntil, item.start));
+            coveredUntil = item.end;
+        }
+        coveredUntil = std::max(coveredUntil, end);
+        start = end;
+    }
+    return result;
+}
+
 std::vector<Occurrence> ICalFeed::Upcoming(int64_t now, size_t maxItems, int horizonDays) const {
     std::vector<Occurrence> out;
     const int64_t to = now + (int64_t)horizonDays * 86400;

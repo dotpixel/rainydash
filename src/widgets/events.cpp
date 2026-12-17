@@ -33,13 +33,17 @@ public:
     explicit EventsWidget(App& app) : Widget(app, L"events") {}
 
     void OnData(int kind) override {
-        if (kind == kDataEvents) Invalidate();
+        if (kind != kDataEvents) return;
+        data_ = app_.Hub().Events();
+        if (data_.loaded || data_.refreshFailed) UpdateRecovery(data_.refreshFailed);
+        Invalidate();
     }
     // The countdown and the progress of a running event depend on the current time.
     void OnMinute() override { Invalidate(); }
 
 protected:
     void LoadConfig() override {
+        data_ = app_.Hub().Events();
         const Config& cfg = app_.Cfg();
         const Kit& k = app_.K();
         time_ = k.Mono(13.5f);
@@ -58,7 +62,7 @@ protected:
 
     void Draw(Gfx& g) override {
         const Kit& k = app_.K();
-        const EventsData data = app_.Hub().Events();
+        const auto& data = data_;
         const float height = DesignSize().height;
         const float left = Kit::kPad, right = kWidth - Kit::kPad;
 
@@ -66,7 +70,18 @@ protected:
         const std::wstring summary =
             data.loaded ? Fmt(L"%zu / %d min", data.items.size(), std::max(1, app_.Settings().calendarRefreshS / 60))
                         : std::wstring();
-        k.Header(g, kWidth, L"AGD", ToUpper(data.loaded ? data.title : data.message), summary);
+        auto heading = ToUpper(data.loaded ? data.title : data.message);
+        const Color* color = nullptr;
+        if (data.refreshFailed) {
+            if (data.loaded) heading = L"STALE · " + heading;
+            color = &k.T().warn;
+        } else if (Recovered()) {
+            heading = L"SYNCED · " + heading;
+            color = &k.T().success;
+        } else if (!data.loaded && !app_.Settings().calendarUrl.empty()) {
+            color = &k.T().active;
+        }
+        k.Header(g, kWidth, L"AGD", heading, summary, color);
 
         const int64_t now = (int64_t)_time64(nullptr);
         const int64_t todayStart = LocalMidnight(LocalTm(now));
@@ -107,7 +122,8 @@ protected:
             }
 
             const float tailWidth = g.TextWidth(tail, note_);
-            g.TextRow(item.allDay ? std::wstring(L"DAY") : FormatTime(timeText_, start), time_, left, y, kRow, k.T().accent);
+            g.TextRow(item.allDay ? std::wstring(L"DAY") : FormatTime(timeText_, start), time_, left, y, kRow,
+                      running ? k.T().accent : k.Dim(0.75f));
             g.TextRow(item.title, title_, left + 64, y, kRow, running ? k.T().accent : k.T().text, HAlign::Left,
                       right - tailWidth - 12 - (left + 64));
             g.TextRow(tail, note_, right, y, kRow, tailAccent ? k.T().accent : k.Dim(0.5f), HAlign::Right);
@@ -136,6 +152,7 @@ protected:
     void OnMiddleClick() override { app_.Hub().RefreshNow(); }
 
 private:
+    EventsData data_;
     TextStyle time_, title_, note_, day_;
     int items_ = 8;
     std::wstring timeText_, openUrl_;

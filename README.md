@@ -12,9 +12,9 @@ C++20, Direct2D + DirectWrite + DirectComposition, no third-party dependencies.
 ## Features
 
 - **Clock** with the date, ISO week, day of the year and a 24-hour ruler showing today's meetings.
-- **Calendar** for the current month.
-- **Top processes** by CPU, memory and GPU.
-- **System**: CPU, GPU and memory load, disk usage.
+- **Calendar** with daily meeting load. Click to switch between the current month and week.
+- **Top processes** by CPU, memory and GPU, with instance counts and optional CPU history.
+- **System**: CPU and GPU history, RAM, dedicated video memory and free disk space.
 - **Network**: download and upload rates with history, LAN and public IP address.
 - **Agenda**: upcoming events from any iCalendar feed (Google Calendar and others), with
   recurring events, moved and cancelled occurrences and time zones handled.
@@ -22,6 +22,12 @@ C++20, Direct2D + DirectWrite + DirectComposition, no third-party dependencies.
 Every widget is a separate transparent window pinned to the desktop, below normal windows,
 and can be dragged with the mouse. Text is rendered at the native resolution of each
 monitor, including fractional scaling such as 150%.
+
+## Design principles
+
+One native executable, no required account or cloud service. Keep data local, integrations
+optional and the main readings visible at a glance. Update only what's needed and measure
+CPU and memory costs. See the [design principles](docs/principles.md).
 
 ## Status
 
@@ -68,12 +74,33 @@ the install portable.
 
 - **Layout.** Each widget has `monitor`, `x`, `y` and `scale`. Dragging a widget rewrites its
   position. The defaults are laid out for a 1280×720 logical-pixel area.
-- **Theme.** The `[theme]` section sets the accent color, panel colors and fonts.
+- **Sampling.** `[general] sampling_interval_ms = 2500` samples System, Processes and
+  Network together every 2.5 seconds (range: 500–600000 ms). An `interval_ms` in any of
+  those sections takes precedence. Remove old overrides to sync the widgets. The calendar
+  and public IP refresh intervals are independent.
+- **Theme.** `[theme]` sets colors and fonts. Orange (`accent`) marks the current event
+  and date. Blue (`active`) indicates calendar loading or CPU/GPU activity at or above
+  `[system] active_percent` (50% by default), including individual entries in Processes.
+  Red (`warn`) flags RAM, VRAM or disk pressure, lost connectivity and failed calendar
+  updates. `STALE` means the last calendar is still visible. After recovery, `RECONNECTED`
+  or `SYNCED` appears in green (`success`) for five seconds.
 - **Fonts.** `.ttf` and `.otf` files in a `fonts` folder next to the configuration can be
   used without installing them.
 - **Calendar.** Put the address of an iCalendar feed into `[events] url`. For Google
   Calendar this is the "Secret address in iCal format" from the calendar's settings.
   Treat it like a password: anyone who has it can read the calendar.
+  With `[events]` enabled, Calendar uses the same feed, independently of the agenda row
+  limit. Bars show time in timed events (full at 8 hours); overlaps count once, all-day
+  events don't count. Set `[calendar] view = week` to start in week view.
+- **Processes.** `×N` counts all running instances with the same name. In `[processes]`,
+  `count = 5` sets the number of rows in each CPU and MEM list (1–20). `gpu_count = 3`
+  sets the GPU rows (0 to `count`; 0 hides GPU). Idle processes stay eligible even at 0.0%.
+  `cpu_style = absolute` uses the full CPU as the scale; `relative` scales to the leader.
+  `history` shows the last 12 samples on the absolute scale, with gaps outside the top list.
+- **System.** In `[system]`, `show_history = 0` hides CPU/GPU trends and `show_vram = 0`
+  hides dedicated memory (adapter with the most VRAM; `--` if unavailable). Disk bars show
+  space used. Set e.g. `disk_d_warn_free_gb = 150` to warn at or below 150 GB free on D:
+  instead of using `warn_percent`. Sizes use powers of 1024.
 
 ## Privacy and network
 

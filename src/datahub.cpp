@@ -39,6 +39,7 @@ void DataHub::Start(HWND notify, const HubSettings& settings) {
         net_ = NetData();
         wanIp_.clear();
         events_ = EventsData();
+        calendar_ = {};
         events_.message = s_.calendarUrl.empty() ? L"Set [events] url in the config" : L"Loading...";
     }
     if (s_.demo) {
@@ -60,18 +61,24 @@ void DataHub::FillDemo() {
     sys_.cpu = 23.4;
     sys_.gpu = 41.0;
     sys_.ram = 62.8;
+    sys_.vramUsed = (uint64_t)(6400 * MB);
+    sys_.vramTotal = (uint64_t)(12288 * MB);
     sys_.self = 0.1;
     sys_.selfMemory = (uint64_t)(19.5 * MB);
     const double used[] = {48.3, 86.1, 21.7, 64.0, 9.5, 73.2};
     const wchar_t* names[] = {L"System", L"Games", L"Data", L"Media", L"Backup", L"Archive"};
-    for (size_t i = 0; i < s_.drives.size(); ++i) sys_.disks.push_back({names[i % 6], s_.drives[i], used[i % 6], true});
+    for (size_t i = 0; i < s_.drives.size(); ++i) {
+        const double percent = used[i % 6];
+        const auto freeBytes = (uint64_t)((1 - percent / 100) * 1024 * 1024 * MB);
+        sys_.disks.push_back({names[i % 6], s_.drives[i], percent, true, freeBytes});
+    }
     sys_.valid = true;
 
     procs_ = ProcData();
-    procs_.cpu = {{L"chrome", 6.2}, {L"Code", 3.1}, {L"dwm", 1.4}, {L"System", 0.9}, {L"explorer", 0.4}};
-    procs_.ram = {{L"chrome", 2400 * MB}, {L"Code", 1300 * MB}, {L"Spotify", 512 * MB}, {L"Discord", 388 * MB},
-                  {L"explorer", 164 * MB}};
-    procs_.gpu = {{L"dwm", 18.5}, {L"chrome", 12.2}, {L"Code", 4.0}};
+    procs_.cpu = {{L"cl", 13.2, 4}, {L"chrome", 4.1, 18}, {L"Code", 2.4, 6}, {L"System", 0.9}, {L"explorer", 0.4}};
+    procs_.ram = {{L"chrome", 2400 * MB, 18}, {L"Code", 1300 * MB, 6}, {L"cl", 920 * MB, 4},
+                  {L"Discord", 388 * MB, 3}, {L"explorer", 164 * MB}};
+    procs_.gpu = {{L"dwm", 18.5}, {L"chrome", 12.2, 18}, {L"Code", 4.0, 6}};
     procs_.valid = true;
 
     net_ = NetData();
@@ -129,6 +136,8 @@ void DataHub::FillDemo() {
         }
     }
     std::stable_sort(all.begin(), all.end(), [](const Occurrence& a, const Occurrence& b) { return a.start < b.start; });
+    const tm local = LocalTm(now);
+    if (s_.needCalendar) calendar_ = MeetingLoad(DaysFromCivil(local.tm_year + 1900, local.tm_mon + 1, 1) - 6, all);
     for (const Occurrence& o : all) {
         if (o.start < midnight + 86400) events_.today.push_back(o);
         if (o.end > now && (int)events_.items.size() < s_.eventCount) events_.items.push_back(o);
@@ -174,17 +183,22 @@ EventsData DataHub::Events() {
     return events_;
 }
 
+CalendarLoad DataHub::Calendar() {
+    std::lock_guard lock(mutex_);
+    return calendar_;
+}
+
 void DataHub::SamplerThread() {
-    SysMon mon;
+    SysMon mon(s_.needSystem && s_.showVram);
     NetMon net;
     NetData netData;
 
     // Prime the delta-based counters, then take the first real sample a second later.
     double cpu = 0, self = 0;
     mon.SampleCpu(cpu, self);
-    {
+    if (s_.needProcesses) {
         ProcData scratch;
-        mon.SampleProcesses(s_.topProcesses, scratch);
+        mon.SampleProcesses(0, 0, scratch);
     }
     if (s_.needNetwork) {
         net.Sample(netData, (size_t)s_.netHistory);
@@ -215,6 +229,7 @@ void DataHub::SamplerThread() {
             d.selfMemory = SysMon::SelfMemory();
             collectGpu(now);
             d.gpu = mon.GpuTotal();
+            if (s_.showVram) mon.ReadVram(d.vramUsed, d.vramTotal);
             // Disk usage changes slowly: refresh it on every other tick.
             if (systemTick++ % 2 == 0) {
                 for (const std::wstring& drive : s_.drives) {
@@ -235,7 +250,7 @@ void DataHub::SamplerThread() {
         if (s_.needProcesses && now >= nextProcesses) {
             collectGpu(now);
             ProcData d;
-            mon.SampleProcesses(s_.topProcesses, d);
+            mon.SampleProcesses(s_.topProcesses, s_.topGpuProcesses, d);
             {
                 std::lock_guard lock(mutex_);
                 procs_ = std::move(d);
@@ -270,7 +285,8 @@ void DataHub::FetchThread() {
     const bool wantWan = s_.needNetwork && !s_.wanUrl.empty();
 
     ICalFeed feed;
-    bool haveFeed = false;
+    bool haveFeed = false, refreshFailed = false;
+    int64_t loadedMonth = 0;
     uint64_t nextCalendar = 0, nextWan = 0, nextList = 0;
     const HANDLE handles[2] = {stop_, refresh_};
 
@@ -281,15 +297,19 @@ void DataHub::FetchThread() {
             const HttpResult r = HttpGet(s_.calendarUrl);
             if (r.ok && feed.Parse(r.body)) {
                 haveFeed = true;
+                refreshFailed = false;
+                loadedMonth = 0;
                 nextCalendar = GetTickCount64() + (uint64_t)s_.calendarRefreshS * 1000;
                 Log(L"calendar: %zu bytes, %zu events", r.body.size(), feed.EventCount());
             } else {
                 Log(L"calendar: fetch failed: %s", r.ok ? L"not an iCalendar feed" : r.error.c_str());
                 nextCalendar = GetTickCount64() + 60 * 1000;
+                refreshFailed = true;
                 if (!haveFeed) {
                     {
                         std::lock_guard lock(mutex_);
                         events_.message = L"Calendar unavailable";
+                        events_.refreshFailed = true;
                     }
                     Notify(kDataEvents);
                 }
@@ -303,9 +323,24 @@ void DataHub::FetchThread() {
             const int64_t unixNow = (int64_t)_time64(nullptr);
             EventsData d;
             d.loaded = true;
+            d.refreshFailed = refreshFailed;
             d.title = feed.Title().empty() ? L"Calendar" : feed.Title();
             d.items = feed.Upcoming(unixNow, (size_t)std::max(1, s_.eventCount));
-            d.today = feed.Upcoming(LocalMidnight(LocalTm(unixNow)), 200, 1);
+            const tm local = LocalTm(unixNow);
+            d.today = feed.Upcoming(LocalMidnight(local), 200, 1);
+            const int64_t month = DaysFromCivil(local.tm_year + 1900, local.tm_mon + 1, 1);
+            if (s_.needCalendar && loadedMonth != month) {
+                tm first = local;
+                first.tm_mday = 1 - 6;
+                // One extra day covers a possible autumn clock change.
+                const auto load = MeetingLoad(month - 6, feed.Upcoming(LocalMidnight(first), SIZE_MAX, 44));
+                loadedMonth = month;
+                std::lock_guard lock(mutex_);
+                if (calendar_ != load) {
+                    calendar_ = load;
+                    Notify(kDataCalendar);
+                }
+            }
             {
                 std::lock_guard lock(mutex_);
                 events_ = std::move(d);
