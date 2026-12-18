@@ -781,7 +781,7 @@ int App::Dump(const std::wstring& path) {
     std::wstring out = Fmt(L"sampling (ms): system=%d processes=%d network=%d\r\n", s.systemIntervalMs,
                            s.processIntervalMs, s.networkIntervalMs);
 
-    SysMon mon(s.showVram);
+    SysMon mon(s.showVram, true);
     NetMon net(s.needNetwork && !s.demo ? s.pingTarget : L"off");
     NetData nd;
     ProcData pd;
@@ -791,12 +791,13 @@ int App::Dump(const std::wstring& path) {
     net.Sample(nd, 200);
     Sleep(1500);
     mon.SampleCpu(cpu, self);
-    mon.CollectGpu();
+    mon.CollectCounters();
     mon.SampleProcesses(s.topProcesses, s.topGpuProcesses, pd);
     net.Sample(nd, 200);
 
     out += Fmt(L"cpu name: %s\r\ncpu %.1f%%  self %.1f%%  gpu %.1f%%  ram %.1f%%\r\n", s.cpuName.c_str(), cpu, self,
                mon.GpuTotal(), SysMon::RamPercent());
+    out += mon.CpuPower() >= 0 ? Fmt(L"cpu power %.1f W\r\n", mon.CpuPower()) : L"cpu power unavailable\r\n";
     if (s.showVram) {
         uint64_t used, total;
         mon.ReadVram(used, total);

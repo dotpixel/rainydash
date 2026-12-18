@@ -14,7 +14,7 @@ C++20, Direct2D + DirectWrite + DirectComposition, no third-party dependencies.
 - **Clock** with the date, ISO week, day of the year and a 24-hour ruler showing today's meetings.
 - **Calendar** with daily meeting load. Click to switch between the current month and week.
 - **Top processes** by CPU, memory and GPU, with instance counts and optional CPU history.
-- **System**: CPU and GPU history, RAM, dedicated video memory and free disk space.
+- **System**: CPU and GPU history, CPU package power, RAM, dedicated video memory and free disk space.
 - **Network**: traffic graphs, LAN and public IP, VPN and connection quality. Click to switch views.
 - **Agenda**: upcoming events from any iCalendar feed (Google Calendar and others), with
   recurring events, moved and cancelled occurrences and time zones handled.
@@ -108,7 +108,9 @@ the install portable.
 - **System.** In `[system]`, `show_history = 0` hides CPU/GPU trends and `show_vram = 0`
   hides dedicated memory (adapter with the most VRAM; `--` if unavailable). Disk bars show
   space used. Set e.g. `disk_d_warn_free_gb = 150` to warn at or below 150 GB free on D:
-  instead of using `warn_percent`. Sizes use powers of 1024.
+  instead of using `warn_percent`. Sizes use powers of 1024. CPU package power (watts, next
+  to the CPU label) comes from the Windows energy meter counters (RAPL) and is hidden where
+  Windows doesn't provide them.
 
 - **Network.** Click NET to cycle through traffic, quality and optional services. Choose the
   initial `[network] view` (`traffic`, `quality` or `services`). `VPN` means Windows reports

@@ -68,14 +68,15 @@ protected:
         k.Header(g, kWidth, L"SYS", ToUpper(d.cpuName), FormatSeconds(app_.Settings().systemIntervalMs));
 
         float y = Kit::kBodyTop;
-        auto load = [&](const wchar_t* label, double value, std::span<const float> trend) {
+        auto load = [&](const wchar_t* label, const std::wstring& suffix, double value, std::span<const float> trend) {
             const bool busy = d.valid && value >= app_.Settings().activePercent;
-            Row(g, y, label, L"", d.valid ? Fmt(L"%.1f%%", value) : L"--", value, busy ? &k.T().active : nullptr);
+            Row(g, y, label, suffix, d.valid ? Fmt(L"%.1f%%", value) : L"--", value, busy ? &k.T().active : nullptr);
             if (showHistory_) k.Trend(g, left + 68, y + 2, 110, 14, trend);
             y += kRowPitch;
         };
-        load(L"CPU", d.cpu, cpu_);
-        load(L"GPU", d.gpu, gpu_);
+        // Package power sits next to the label, like the drive letter below; no reading, no suffix.
+        load(L"CPU", d.valid && d.cpuPower >= 0 ? Fmt(L"%.0f W", d.cpuPower) : L"", d.cpu, cpu_);
+        load(L"GPU", L"", d.gpu, gpu_);
         if (showVram_) {
             const double percent = d.vramTotal ? 100.0 * d.vramUsed / d.vramTotal : 0;
             Row(g, y, L"VRAM", L"", d.vramTotal ? Fmt(L"%.1f / %.1f GB", d.vramUsed / kGB, d.vramTotal / kGB) : L"--",

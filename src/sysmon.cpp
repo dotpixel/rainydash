@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <span>
 #include <unordered_map>
 
 namespace {
@@ -97,6 +98,22 @@ void EraseAll(std::wstring& s, const wchar_t* what) {
     for (size_t p; (p = s.find(what)) != std::wstring::npos;) s.erase(p, n);
 }
 
+// Reads every instance of a wildcard counter into `buffer`; empty on failure.
+std::span<const PDH_FMT_COUNTERVALUE_ITEM_W> ReadInstances(PDH_HCOUNTER counter, std::vector<BYTE>& buffer) {
+    DWORD size = 0, count = 0;
+    PDH_STATUS st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, nullptr);
+    if (st != (PDH_STATUS)PDH_MORE_DATA || size == 0) return {};
+    if (buffer.size() < size) buffer.resize(size);
+    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+    st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, items);
+    if (st != ERROR_SUCCESS) return {};
+    return {items, count};
+}
+
+bool Valid(const PDH_FMT_COUNTERVALUE& value) {
+    return value.CStatus == PDH_CSTATUS_VALID_DATA || value.CStatus == PDH_CSTATUS_NEW_DATA;
+}
+
 }  // namespace
 
 struct SysMon::Impl {
@@ -113,10 +130,12 @@ struct SysMon::Impl {
     uint64_t procSystemTime = 0;
     std::vector<BYTE> buffer = std::vector<BYTE>(512 * 1024);
 
-    // GPU
+    // GPU and CPU power
     PDH_HQUERY query = nullptr;
     PDH_HCOUNTER counter = nullptr;
     PDH_HCOUNTER dedicated = nullptr;
+    PDH_HCOUNTER energy = nullptr;
+    double cpuPower = -1;
     uint64_t capacity = 0;
     bool collected = false;
     std::vector<BYTE> pdhBuffer;
@@ -124,7 +143,7 @@ struct SysMon::Impl {
     double gpuTotal = 0;
 };
 
-SysMon::SysMon(bool needVram) : impl_(std::make_unique<Impl>()) {
+SysMon::SysMon(bool needVram, bool needPower) : impl_(std::make_unique<Impl>()) {
     if (PdhOpenQueryW(nullptr, 0, &impl_->query) == ERROR_SUCCESS) {
         if (needVram) {
             const auto desc = LargestAdapter();
@@ -135,12 +154,15 @@ SysMon::SysMon(bool needVram) : impl_(std::make_unique<Impl>()) {
                     impl_->capacity = desc.DedicatedVideoMemory;
             }
         }
+        if (needPower &&
+            PdhAddEnglishCounterW(impl_->query, L"\\Energy Meter(*)\\Power", 0, &impl_->energy) != ERROR_SUCCESS) {
+            impl_->energy = nullptr;
+        }
         if (PdhAddEnglishCounterW(impl_->query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &impl_->counter) !=
             ERROR_SUCCESS) {
             impl_->counter = nullptr;
-        } else {
-            PdhCollectQueryData(impl_->query);  // rate counters need a first sample
         }
+        PdhCollectQueryData(impl_->query);  // rate counters need a first sample
     }
 }
 
@@ -199,20 +221,30 @@ uint64_t SysMon::SelfMemory() {
     return 0;
 }
 
-void SysMon::CollectGpu() {
+void SysMon::CollectCounters() {
     Impl& s = *impl_;
     s.gpuByPid.clear();
     s.gpuTotal = 0;
+    s.cpuPower = -1;
     s.collected = s.query && PdhCollectQueryData(s.query) == ERROR_SUCCESS;
-    if (!s.collected || !s.counter) return;
+    if (!s.collected) return;
 
-    DWORD size = 0, count = 0;
-    PDH_STATUS st = PdhGetFormattedCounterArrayW(s.counter, PDH_FMT_DOUBLE, &size, &count, nullptr);
-    if (st != (PDH_STATUS)PDH_MORE_DATA || size == 0) return;
-    if (s.pdhBuffer.size() < size) s.pdhBuffer.resize(size);
-    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(s.pdhBuffer.data());
-    st = PdhGetFormattedCounterArrayW(s.counter, PDH_FMT_DOUBLE, &size, &count, items);
-    if (st != ERROR_SUCCESS) return;
+    // Instances are "RAPL_Package0_PKG", "RAPL_Package0_Core0_CORE" and so on, in milliwatts.
+    // The package figure already includes the cores; add up packages on multi-socket systems.
+    if (s.energy) {
+        double milliwatts = 0;
+        bool any = false;
+        for (const auto& item : ReadInstances(s.energy, s.pdhBuffer)) {
+            if (!item.szName || !Valid(item.FmtValue) || !std::wstring_view(item.szName).ends_with(L"_PKG")) continue;
+            milliwatts += item.FmtValue.doubleValue;
+            any = true;
+        }
+        if (any) s.cpuPower = std::max(milliwatts, 0.0) / 1000;
+    }
+
+    if (!s.counter) return;
+    const auto items = ReadInstances(s.counter, s.pdhBuffer);
+    const DWORD count = (DWORD)items.size();
 
     // Instance names look like "pid_1234_luid_0x..._0x..._phys_0_eng_3_engtype_3D".
     // Like Task Manager: an engine's load is the sum over processes, the GPU's
@@ -220,9 +252,7 @@ void SysMon::CollectGpu() {
     std::unordered_map<std::wstring, double> byEngine;
     std::unordered_map<DWORD, std::unordered_map<std::wstring, double>> byPidType;
     for (DWORD i = 0; i < count; ++i) {
-        if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA && items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA) {
-            continue;
-        }
+        if (!Valid(items[i].FmtValue)) continue;
         const double value = items[i].FmtValue.doubleValue;
         if (value <= 0 || !items[i].szName) continue;
         const std::wstring_view name = items[i].szName;
@@ -245,12 +275,14 @@ void SysMon::CollectGpu() {
 
 double SysMon::GpuTotal() const { return impl_->gpuTotal; }
 
+double SysMon::CpuPower() const { return impl_->cpuPower; }
+
 void SysMon::ReadVram(uint64_t& used, uint64_t& total) const {
     used = total = 0;
     if (!impl_->collected || !impl_->capacity) return;
     PDH_FMT_COUNTERVALUE value{};
     if (PdhGetFormattedCounterValue(impl_->dedicated, PDH_FMT_LARGE, nullptr, &value) == ERROR_SUCCESS &&
-        (value.CStatus == PDH_CSTATUS_VALID_DATA || value.CStatus == PDH_CSTATUS_NEW_DATA) && value.largeValue >= 0) {
+        Valid(value) && value.largeValue >= 0) {
         used = (uint64_t)value.largeValue;
         total = impl_->capacity;
     }

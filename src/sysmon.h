@@ -26,6 +26,7 @@ struct SysData {
     double cpu = 0;   // total CPU load, percent
     double self = 0;  // CPU used by this process, percent
     double gpu = 0;   // busiest GPU engine, percent
+    double cpuPower = -1;  // CPU package power, watts; negative = unavailable
     double ram = 0;   // physical memory in use, percent
     uint64_t vramUsed = 0, vramTotal = 0;  // dedicated bytes; zero total = unavailable
     uint64_t selfMemory = 0;  // private working set of this process, bytes
@@ -56,7 +57,7 @@ struct NetData {
 // counters, so use it from a single thread.
 class SysMon {
 public:
-    explicit SysMon(bool needVram);
+    SysMon(bool needVram, bool needPower);
     ~SysMon();
     SysMon(const SysMon&) = delete;
     SysMon& operator=(const SysMon&) = delete;
@@ -64,10 +65,14 @@ public:
     void SampleCpu(double& total, double& self);
     static double RamPercent();
     static uint64_t SelfMemory();
-    // GPU utilisation comes from the "GPU Engine" performance counters.
-    void CollectGpu();
+    // Samples the performance counters behind GpuTotal, ReadVram, CpuPower and the
+    // per-process GPU load. GPU utilisation comes from the "GPU Engine" counters.
+    void CollectCounters();
     double GpuTotal() const;
     void ReadVram(uint64_t& used, uint64_t& total) const;
+    // Package power from the RAPL "Energy Meter" counters, watts; negative if Windows
+    // does not expose them for this CPU.
+    double CpuPower() const;
     void SampleProcesses(int count, int gpuCount, ProcData& out);
 
     // `customName` replaces the volume label.
