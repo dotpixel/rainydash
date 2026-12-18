@@ -114,6 +114,43 @@ bool Valid(const PDH_FMT_COUNTERVALUE& value) {
     return value.CStatus == PDH_CSTATUS_VALID_DATA || value.CStatus == PDH_CSTATUS_NEW_DATA;
 }
 
+// Minimal D3DKMT structs (d3dkmthk.h) loaded from gdi32.dll to read GPU temperature
+// without WDK headers or extra link dependencies.
+constexpr UINT kKmtQueryAdapterPerfData = 62;
+
+struct KmtOpenAdapterFromLuid {
+    LUID AdapterLuid;
+    UINT hAdapter;
+};
+
+struct KmtCloseAdapter {
+    UINT hAdapter;
+};
+
+struct KmtQueryAdapterInfo {
+    UINT hAdapter;
+    UINT Type;
+    alignas(8) void* pPrivateDriverData;
+    UINT PrivateDriverDataSize;
+};
+
+struct KmtAdapterPerfData {
+    UINT32 PhysicalAdapterIndex;
+    alignas(8) ULONGLONG MemoryFrequency;
+    alignas(8) ULONGLONG MaxMemoryFrequency;
+    alignas(8) ULONGLONG MaxMemoryFrequencyOC;
+    alignas(8) ULONGLONG MemoryBandwidth;
+    alignas(8) ULONGLONG PCIEBandwidth;
+    ULONG FanRPM;
+    ULONG Power;
+    ULONG Temperature;  // deci-Celsius (1 = 0.1 C)
+    UCHAR PowerStateOverride;
+};
+
+using FnKmtOpenFromLuid = NTSTATUS(APIENTRY*)(KmtOpenAdapterFromLuid*);
+using FnKmtQueryAdapterInfo = NTSTATUS(APIENTRY*)(const KmtQueryAdapterInfo*);
+using FnKmtCloseAdapter = NTSTATUS(APIENTRY*)(const KmtCloseAdapter*);
+
 }  // namespace
 
 struct SysMon::Impl {
@@ -130,12 +167,23 @@ struct SysMon::Impl {
     uint64_t procSystemTime = 0;
     std::vector<BYTE> buffer = std::vector<BYTE>(512 * 1024);
 
-    // GPU and CPU power
+    // GPU, CPU power and D3DKMT adapter handle for GPU temperature
     PDH_HQUERY query = nullptr;
     PDH_HCOUNTER counter = nullptr;
     PDH_HCOUNTER dedicated = nullptr;
     PDH_HCOUNTER energy = nullptr;
     double cpuPower = -1;
+    UINT kmtAdapter = 0;
+    FnKmtQueryAdapterInfo kmtQuery = nullptr;
+    FnKmtCloseAdapter kmtClose = nullptr;
+
+    // disk activity
+    struct DiskCounters {
+        std::wstring drive;
+        size_t index = 0;
+        PDH_HCOUNTER read = nullptr, write = nullptr, idle = nullptr;
+    };
+    std::vector<DiskCounters> disks;
     uint64_t capacity = 0;
     bool collected = false;
     std::vector<BYTE> pdhBuffer;
@@ -143,18 +191,47 @@ struct SysMon::Impl {
     double gpuTotal = 0;
 };
 
-SysMon::SysMon(bool needVram, bool needPower) : impl_(std::make_unique<Impl>()) {
-    if (PdhOpenQueryW(nullptr, 0, &impl_->query) == ERROR_SUCCESS) {
-        if (needVram) {
-            const auto desc = LargestAdapter();
-            if (desc.DedicatedVideoMemory) {
-                const auto path = Fmt(L"\\GPU Adapter Memory(luid_0x%08x_0x%08x_phys_0)\\Dedicated Usage",
-                                      (unsigned)desc.AdapterLuid.HighPart, (unsigned)desc.AdapterLuid.LowPart);
-                if (PdhAddEnglishCounterW(impl_->query, path.c_str(), 0, &impl_->dedicated) == ERROR_SUCCESS)
-                    impl_->capacity = desc.DedicatedVideoMemory;
+SysMon::SysMon(bool needVram, bool needSensors, std::span<const std::wstring> ioDrives)
+    : impl_(std::make_unique<Impl>()) {
+    const DXGI_ADAPTER_DESC1 adapter = (needVram || needSensors) ? LargestAdapter() : DXGI_ADAPTER_DESC1{};
+    if (needSensors && (adapter.AdapterLuid.LowPart || adapter.AdapterLuid.HighPart)) {
+        if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll")) {
+            auto open = reinterpret_cast<FnKmtOpenFromLuid>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid"));
+            impl_->kmtQuery = reinterpret_cast<FnKmtQueryAdapterInfo>(GetProcAddress(gdi, "D3DKMTQueryAdapterInfo"));
+            impl_->kmtClose = reinterpret_cast<FnKmtCloseAdapter>(GetProcAddress(gdi, "D3DKMTCloseAdapter"));
+            if (open && impl_->kmtQuery && impl_->kmtClose) {
+                KmtOpenAdapterFromLuid req{adapter.AdapterLuid, 0};
+                if (open(&req) >= 0) impl_->kmtAdapter = req.hAdapter;
             }
         }
-        if (needPower &&
+    }
+    if (PdhOpenQueryW(nullptr, 0, &impl_->query) == ERROR_SUCCESS) {
+        if (needVram && adapter.DedicatedVideoMemory) {
+            const auto path = Fmt(L"\\GPU Adapter Memory(luid_0x%08x_0x%08x_phys_0)\\Dedicated Usage",
+                                  (unsigned)adapter.AdapterLuid.HighPart, (unsigned)adapter.AdapterLuid.LowPart);
+            if (PdhAddEnglishCounterW(impl_->query, path.c_str(), 0, &impl_->dedicated) == ERROR_SUCCESS)
+                impl_->capacity = adapter.DedicatedVideoMemory;
+        }
+        // Per volume rather than per physical disk, so the counters match the drives shown.
+        for (size_t i = 0; i < ioDrives.size(); ++i) {
+            const std::wstring& drive = ioDrives[i];
+            Impl::DiskCounters c{drive, i};
+            const auto rd = Fmt(L"\\LogicalDisk(%s)\\Disk Read Bytes/sec", drive.c_str());
+            const auto wr = Fmt(L"\\LogicalDisk(%s)\\Disk Write Bytes/sec", drive.c_str());
+            const auto idle = Fmt(L"\\LogicalDisk(%s)\\%% Idle Time", drive.c_str());
+            if (PdhAddEnglishCounterW(impl_->query, rd.c_str(), 0, &c.read) != ERROR_SUCCESS) continue;
+            if (PdhAddEnglishCounterW(impl_->query, wr.c_str(), 0, &c.write) != ERROR_SUCCESS) {
+                PdhRemoveCounter(c.read);
+                continue;
+            }
+            if (PdhAddEnglishCounterW(impl_->query, idle.c_str(), 0, &c.idle) != ERROR_SUCCESS) {
+                PdhRemoveCounter(c.read);
+                PdhRemoveCounter(c.write);
+                continue;
+            }
+            impl_->disks.push_back(std::move(c));
+        }
+        if (needSensors &&
             PdhAddEnglishCounterW(impl_->query, L"\\Energy Meter(*)\\Power", 0, &impl_->energy) != ERROR_SUCCESS) {
             impl_->energy = nullptr;
         }
@@ -167,6 +244,10 @@ SysMon::SysMon(bool needVram, bool needPower) : impl_(std::make_unique<Impl>()) 
 }
 
 SysMon::~SysMon() {
+    if (impl_->kmtAdapter && impl_->kmtClose) {
+        KmtCloseAdapter req{impl_->kmtAdapter};
+        impl_->kmtClose(&req);
+    }
     if (impl_->query) PdhCloseQuery(impl_->query);
 }
 
@@ -195,10 +276,12 @@ void SysMon::SampleCpu(double& total, double& self) {
     s.cpuPrimed = true;
 }
 
-double SysMon::RamPercent() {
+void SysMon::ReadRam(uint64_t& used, uint64_t& total) {
+    used = total = 0;
     MEMORYSTATUSEX ms{sizeof(ms)};
-    if (!GlobalMemoryStatusEx(&ms) || ms.ullTotalPhys == 0) return 0;
-    return 100.0 * (double)(ms.ullTotalPhys - ms.ullAvailPhys) / (double)ms.ullTotalPhys;
+    if (!GlobalMemoryStatusEx(&ms) || ms.ullTotalPhys == 0) return;
+    total = ms.ullTotalPhys;
+    used = ms.ullTotalPhys - ms.ullAvailPhys;
 }
 
 uint64_t SysMon::SelfMemory() {
@@ -276,6 +359,44 @@ void SysMon::CollectCounters() {
 double SysMon::GpuTotal() const { return impl_->gpuTotal; }
 
 double SysMon::CpuPower() const { return impl_->cpuPower; }
+
+double SysMon::ReadGpuTemp() const {
+    if (!impl_->kmtAdapter || !impl_->kmtQuery) return -1;
+    KmtAdapterPerfData data{};
+    KmtQueryAdapterInfo req{impl_->kmtAdapter, kKmtQueryAdapterPerfData, &data, sizeof(data)};
+    if (impl_->kmtQuery(&req) < 0 || data.Temperature == 0) return -1;
+    return data.Temperature / 10.0;
+}
+
+DiskIo SysMon::ReadDiskIo() const {
+    DiskIo io;
+    if (!impl_->collected) return io;
+    const double kNamed = 1024.0 * 1024;  // background writes alone don't name a drive
+    double mostRead = kNamed, mostWrite = kNamed;
+    for (const auto& c : impl_->disks) {
+        PDH_FMT_COUNTERVALUE rd{}, wr{}, idle{};
+        if (PdhGetFormattedCounterValue(c.read, PDH_FMT_DOUBLE, nullptr, &rd) != ERROR_SUCCESS || !Valid(rd)) continue;
+        if (PdhGetFormattedCounterValue(c.write, PDH_FMT_DOUBLE, nullptr, &wr) != ERROR_SUCCESS || !Valid(wr))
+            continue;
+        const double readRate = std::max(rd.doubleValue, 0.0);
+        const double writeRate = std::max(wr.doubleValue, 0.0);
+        io.readRate = std::max(io.readRate, 0.0) + readRate;
+        io.writeRate = std::max(io.writeRate, 0.0) + writeRate;
+        if (readRate >= mostRead) {
+            mostRead = readRate;
+            io.readDrive = c.drive;
+        }
+        if (writeRate >= mostWrite) {
+            mostWrite = writeRate;
+            io.writeDrive = c.drive;
+        }
+        if (readRate + writeRate >= kNamed && c.index < 32) io.activeMask |= 1u << c.index;
+        if (PdhGetFormattedCounterValue(c.idle, PDH_FMT_DOUBLE, nullptr, &idle) == ERROR_SUCCESS && Valid(idle)) {
+            io.active = std::max(io.active, std::clamp(100 - idle.doubleValue, 0.0, 100.0));
+        }
+    }
+    return io;
+}
 
 void SysMon::ReadVram(uint64_t& used, uint64_t& total) const {
     used = total = 0;

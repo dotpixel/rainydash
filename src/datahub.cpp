@@ -72,7 +72,10 @@ void DataHub::FillDemo() {
     sys_.cpu = 23.4;
     sys_.gpu = 41.0;
     sys_.cpuPower = 38.6;
-    sys_.ram = 62.8;
+    sys_.gpuTemp = 47.0;
+    sys_.diskIo = {18.4 * MB, 6.2 * MB, 12.0, L"C:", L"E:", (1u << 0) | (1u << 2)};
+    sys_.ramUsed = (uint64_t)(20100 * MB);
+    sys_.ramTotal = (uint64_t)(32768 * MB);
     sys_.vramUsed = (uint64_t)(6400 * MB);
     sys_.vramTotal = (uint64_t)(12288 * MB);
     sys_.self = 0.1;
@@ -246,7 +249,11 @@ std::wstring DataHub::UpdateTag() {
 void DataHub::SamplerThread() {
     // A network-only sampler needs neither GPU performance counters nor a process buffer.
     std::optional<SysMon> mon;
-    if (s_.needSystem || s_.needProcesses) mon.emplace(s_.needSystem && s_.showVram, s_.needSystem);
+    const bool diskIo = s_.needSystem && s_.showDiskIo;
+    if (s_.needSystem || s_.needProcesses) {
+        mon.emplace(s_.needSystem && s_.showVram, s_.needSystem,
+                    diskIo ? std::span<const std::wstring>(s_.drives) : std::span<const std::wstring>());
+    }
     NetMon net(s_.needNetwork ? s_.pingTarget : L"off");
     NetData netData;
     netData.today = today_;
@@ -282,11 +289,13 @@ void DataHub::SamplerThread() {
             SysData d;
             d.cpuName = s_.cpuName;
             mon->SampleCpu(d.cpu, d.self);
-            d.ram = SysMon::RamPercent();
+            SysMon::ReadRam(d.ramUsed, d.ramTotal);
             d.selfMemory = SysMon::SelfMemory();
             collectGpu(now);
             d.gpu = mon->GpuTotal();
             d.cpuPower = mon->CpuPower();
+            d.gpuTemp = mon->ReadGpuTemp();
+            if (diskIo) d.diskIo = mon->ReadDiskIo();
             if (s_.showVram) mon->ReadVram(d.vramUsed, d.vramTotal);
             // Disk usage changes slowly: refresh it on every other tick.
             if (systemTick++ % 2 == 0) {

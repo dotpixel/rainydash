@@ -48,8 +48,8 @@ public:
     // Accent box with dark text, vertically centered in a row; returns its width.
     float Tag(Gfx& g, float x, float rowTop, float rowHeight, std::wstring_view text, const TextStyle& style,
               float padX = 5) const;
-    // Section label followed by a rule; kSubHeight tall.
-    void Sub(Gfx& g, float x, float y, float w, std::wstring_view label) const;
+    // Section label followed by a rule (and an optional right label); kSubHeight tall.
+    void Sub(Gfx& g, float x, float y, float w, std::wstring_view label, std::wstring_view right = {}) const;
     // `count` blocks, the first `filled` in the fill color.
     void Seg(Gfx& g, float x, float y, int count, int filled, float blockWidth, float gap, float height,
              const Color& fill) const;

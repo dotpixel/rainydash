@@ -45,6 +45,7 @@ struct HubSettings {
     // Serve made-up data instead of sampling the machine (screenshots, design work).
     bool demo = false;
     bool showVram = true;
+    bool showDiskIo = true;
     double activePercent = 50;
     bool needCalendar = true;
 

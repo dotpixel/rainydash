@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,15 +22,26 @@ struct DiskInfo {
     uint64_t freeBytes = 0;
 };
 
+struct DiskIo {
+    double readRate = -1;     // bytes read per second, all drives; negative = unavailable
+    double writeRate = -1;    // bytes written per second, all drives; negative = unavailable
+    double active = 0;        // active time of the busiest drive, percent
+    std::wstring readDrive;   // drive with the most read traffic, "C:"; empty when nearly idle
+    std::wstring writeDrive;  // drive with the most write traffic, "E:"; empty when nearly idle
+    uint32_t activeMask = 0;  // bit i set when drives[i] has >= 1 MB/s combined traffic
+};
+
 struct SysData {
     std::wstring cpuName;
     double cpu = 0;   // total CPU load, percent
     double self = 0;  // CPU used by this process, percent
-    double gpu = 0;   // busiest GPU engine, percent
+    double gpu = 0;        // busiest GPU engine, percent
     double cpuPower = -1;  // CPU package power, watts; negative = unavailable
-    double ram = 0;   // physical memory in use, percent
+    double gpuTemp = -1;   // GPU temperature, Celsius; negative = unavailable
+    uint64_t ramUsed = 0, ramTotal = 0;    // physical memory bytes; zero total = unavailable
     uint64_t vramUsed = 0, vramTotal = 0;  // dedicated bytes; zero total = unavailable
     uint64_t selfMemory = 0;  // private working set of this process, bytes
+    DiskIo diskIo;
     std::vector<DiskInfo> disks;
     bool valid = false;
 };
@@ -57,22 +69,27 @@ struct NetData {
 // counters, so use it from a single thread.
 class SysMon {
 public:
-    SysMon(bool needVram, bool needPower);
+    // `needSensors` enables CPU package power and GPU temperature. `ioDrives` ("C:") get
+    // read/write traffic counters; empty means no disk activity.
+    SysMon(bool needVram, bool needSensors, std::span<const std::wstring> ioDrives = {});
     ~SysMon();
     SysMon(const SysMon&) = delete;
     SysMon& operator=(const SysMon&) = delete;
 
     void SampleCpu(double& total, double& self);
-    static double RamPercent();
+    static void ReadRam(uint64_t& used, uint64_t& total);
     static uint64_t SelfMemory();
-    // Samples the performance counters behind GpuTotal, ReadVram, CpuPower and the
-    // per-process GPU load. GPU utilisation comes from the "GPU Engine" counters.
+    // Samples the performance counters behind GpuTotal, ReadVram, CpuPower, ReadDiskIo
+    // and the per-process GPU load. GPU utilisation comes from the "GPU Engine" counters.
     void CollectCounters();
     double GpuTotal() const;
     void ReadVram(uint64_t& used, uint64_t& total) const;
     // Package power from the RAPL "Energy Meter" counters, watts; negative if Windows
     // does not expose them for this CPU.
     double CpuPower() const;
+    // GPU temperature via D3DKMT, Celsius; negative if the driver does not expose it.
+    double ReadGpuTemp() const;
+    DiskIo ReadDiskIo() const;
     void SampleProcesses(int count, int gpuCount, ProcData& out);
 
     // `customName` replaces the volume label.

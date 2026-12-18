@@ -71,10 +71,16 @@ void Kit::Header(Gfx& g, float w, std::wstring_view tagText, std::wstring_view t
               std::max(10.0f, w - kPad - x - rightWidth - 10));
 }
 
-void Kit::Sub(Gfx& g, float x, float y, float w, std::wstring_view label) const {
+void Kit::Sub(Gfx& g, float x, float y, float w, std::wstring_view label, std::wstring_view right) const {
     const float labelWidth = g.TextWidth(label, sub) + sub.tracking;
     g.TextRow(label, sub, x, y, kSubHeight, theme_.accent);
-    g.HLine(x + labelWidth + 8, x + w, y + kSubHeight / 2, Dim(0.14f));
+    float lineEnd = x + w;
+    if (!right.empty()) {
+        const float rightWidth = g.TextWidth(right, sub) + sub.tracking;
+        g.TextRow(right, sub, x + w, y, kSubHeight, Dim(0.45f), HAlign::Right);
+        lineEnd -= rightWidth + 8;
+    }
+    if (lineEnd > x + labelWidth + 8) g.HLine(x + labelWidth + 8, lineEnd, y + kSubHeight / 2, Dim(0.14f));
 }
 
 void Kit::Seg(Gfx& g, float x, float y, int count, int filled, float blockWidth, float gap, float height,

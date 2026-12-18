@@ -158,6 +158,8 @@ warn_percent = 80
 ; Show 30-sample CPU/GPU trends and dedicated video memory
 show_history = 1
 show_vram = 1
+; Show disk traffic (read + write, MB/s) of the drives above
+show_disk_io = 1
 ; Show how much CPU and memory rainydash itself uses
 show_self = 1
 
@@ -336,6 +338,7 @@ HubSettings App::BuildSettings() const {
     HubSettings s;
     s.needSystem = cfg_.Bool(L"system", L"enabled", true);
     s.showVram = cfg_.Bool(L"system", L"show_vram", true);
+    s.showDiskIo = cfg_.Bool(L"system", L"show_disk_io", true);
     s.activePercent = std::clamp(cfg_.Num(L"system", L"active_percent", 50), 1.0, 100.0);
     s.needProcesses = cfg_.Bool(L"processes", L"enabled", true);
     s.needNetwork = cfg_.Bool(L"network", L"enabled", true);
@@ -781,7 +784,7 @@ int App::Dump(const std::wstring& path) {
     std::wstring out = Fmt(L"sampling (ms): system=%d processes=%d network=%d\r\n", s.systemIntervalMs,
                            s.processIntervalMs, s.networkIntervalMs);
 
-    SysMon mon(s.showVram, true);
+    SysMon mon(s.showVram, true, s.drives);
     NetMon net(s.needNetwork && !s.demo ? s.pingTarget : L"off");
     NetData nd;
     ProcData pd;
@@ -795,9 +798,21 @@ int App::Dump(const std::wstring& path) {
     mon.SampleProcesses(s.topProcesses, s.topGpuProcesses, pd);
     net.Sample(nd, 200);
 
-    out += Fmt(L"cpu name: %s\r\ncpu %.1f%%  self %.1f%%  gpu %.1f%%  ram %.1f%%\r\n", s.cpuName.c_str(), cpu, self,
-               mon.GpuTotal(), SysMon::RamPercent());
+    uint64_t ramUsed = 0, ramTotal = 0;
+    SysMon::ReadRam(ramUsed, ramTotal);
+    const double ramPct = ramTotal ? 100.0 * ramUsed / ramTotal : 0;
+    const double kGB = 1024.0 * 1024 * 1024;
+    out += Fmt(L"cpu name: %s\r\ncpu %.1f%%  self %.1f%%  gpu %.1f%%  ram %.1f / %.1f GB (%.1f%%)\r\n",
+               s.cpuName.c_str(), cpu, self, mon.GpuTotal(), ramUsed / kGB, ramTotal / kGB, ramPct);
     out += mon.CpuPower() >= 0 ? Fmt(L"cpu power %.1f W\r\n", mon.CpuPower()) : L"cpu power unavailable\r\n";
+    const double gpuTemp = mon.ReadGpuTemp();
+    out += gpuTemp >= 0 ? Fmt(L"gpu temp %.1f C\r\n", gpuTemp) : L"gpu temp unavailable\r\n";
+    const DiskIo io = mon.ReadDiskIo();
+    out += io.readRate >= 0
+               ? Fmt(L"disk io read %.0f (%s)  write %.0f (%s) bytes/s  active %.1f%%\r\n", io.readRate,
+                     io.readDrive.empty() ? L"-" : io.readDrive.c_str(), io.writeRate,
+                     io.writeDrive.empty() ? L"-" : io.writeDrive.c_str(), io.active)
+               : L"disk io unavailable\r\n";
     if (s.showVram) {
         uint64_t used, total;
         mon.ReadVram(used, total);
