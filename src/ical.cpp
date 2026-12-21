@@ -668,29 +668,50 @@ void ICalFeed::Impl::Expand(const Event& ev, int64_t from, int64_t to, std::vect
     }
 }
 
-CalendarLoad MeetingLoad(int64_t firstDay, const std::vector<Occurrence>& events) {
-    CalendarLoad result{firstDay};
+namespace {
+
+// Seconds of each local day covered by the events `pick` selects.
+template <class Pick>
+void DayCoverage(int64_t firstDay, const std::vector<Occurrence>& events, std::array<int, 43>& out, Pick pick) {
     tm date{};
     CivilFromDays(firstDay, date.tm_year, date.tm_mon, date.tm_mday);
     date.tm_year -= 1900;
     --date.tm_mon;
     int64_t start = LocalMidnight(date);
     size_t next = 0;
-    // A single cursor merges overlaps, including meetings spanning several days.
+    // A single cursor merges overlaps, including events spanning several days.
     int64_t coveredUntil = start;
-    for (int& seconds : result.seconds) {
+    for (int& seconds : out) {
         ++date.tm_mday;
         const int64_t end = LocalMidnight(date);
         seconds = (int)(std::min(end, coveredUntil) - start);
         while (next < events.size() && events[next].start < end) {
             const auto& item = events[next++];
-            if (item.allDay || item.end <= item.start || item.end <= coveredUntil) continue;
+            if (!pick(item) || item.end <= item.start || item.end <= coveredUntil) continue;
             if (coveredUntil < end) seconds += (int)(std::min(end, item.end) - std::max(coveredUntil, item.start));
             coveredUntil = item.end;
         }
         coveredUntil = std::max(coveredUntil, end);
         start = end;
     }
+}
+
+}  // namespace
+
+CalendarLoad MeetingLoad(int64_t firstDay, const std::vector<Occurrence>& events,
+                         const std::vector<std::wstring>& awayTitles) {
+    std::vector<char> away(events.size(), 0);
+    if (!awayTitles.empty()) {
+        for (size_t i = 0; i < events.size(); ++i) {
+            const std::wstring title = ToLower(events[i].title);
+            away[i] = std::find(awayTitles.begin(), awayTitles.end(), title) != awayTitles.end();
+        }
+    }
+    auto isAway = [&](const Occurrence& o) { return away[(size_t)(&o - events.data())] != 0; };
+
+    CalendarLoad result{firstDay};
+    DayCoverage(firstDay, events, result.seconds, [&](const Occurrence& o) { return !o.allDay && !isAway(o); });
+    DayCoverage(firstDay, events, result.away, isAway);
     return result;
 }
 

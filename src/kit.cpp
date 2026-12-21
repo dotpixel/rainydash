@@ -84,10 +84,12 @@ void Kit::Sub(Gfx& g, float x, float y, float w, std::wstring_view label, std::w
 }
 
 void Kit::Seg(Gfx& g, float x, float y, int count, int filled, float blockWidth, float gap, float height,
-              const Color& fill) const {
+              const Color& fill, int extra, const Color* extraFill) const {
     const Color track = Dim(0.15f);
+    if (!extraFill) extra = 0;
     for (int i = 0; i < count; ++i) {
-        g.FillRect(x + i * (blockWidth + gap), y, blockWidth, height, i < filled ? fill : track);
+        const Color& color = i < filled ? fill : i < filled + extra ? *extraFill : track;
+        g.FillRect(x + i * (blockWidth + gap), y, blockWidth, height, color);
     }
 }
 

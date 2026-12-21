@@ -16,17 +16,25 @@ struct Occurrence {
 // Month plus six days on either side, so weeks crossing a month boundary fit.
 struct CalendarLoad {
     int64_t firstDay = 0;  // civil days since 1970-01-01
-    std::array<int, 43> seconds{};
+    std::array<int, 43> seconds{};  // events
+    std::array<int, 43> away{};     // out of office
 
-    int Busy(int64_t day) const {
-        const auto index = (size_t)(day - firstDay);
-        return index < seconds.size() ? seconds[index] : 0;
-    }
+    int Busy(int64_t day) const { return At(seconds, day); }
+    int Away(int64_t day) const { return At(away, day); }
     bool operator==(const CalendarLoad&) const = default;
+
+private:
+    int At(const std::array<int, 43>& values, int64_t day) const {
+        const auto index = (size_t)(day - firstDay);
+        return index < values.size() ? values[index] : 0;
+    }
 };
 
 // Input is ordered by start, as returned by Upcoming. Split at local midnights.
-CalendarLoad MeetingLoad(int64_t firstDay, const std::vector<Occurrence>& events);
+// Events whose title is one of `awayTitles` (lower case) count as time away,
+// all-day ones included; the rest count as events unless they are all-day.
+CalendarLoad MeetingLoad(int64_t firstDay, const std::vector<Occurrence>& events,
+                         const std::vector<std::wstring>& awayTitles = {});
 
 // Parser for an iCalendar (RFC 5545) feed with recurrence expansion:
 // RRULE (DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, COUNT, UNTIL, BYDAY,

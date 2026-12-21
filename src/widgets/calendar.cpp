@@ -9,6 +9,7 @@ namespace {
 const float kWidth = 288, kHeight = 222;
 
 // Month grid: today as an accent block, weekends and neighbouring months dimmed.
+// Under each day a bar of event time (accent) followed by time away (grey).
 class CalendarWidget : public Widget {
 public:
     explicit CalendarWidget(App& app) : Widget(app, L"calendar") {}
@@ -60,13 +61,19 @@ protected:
                 int y, m, d;
                 CivilFromDays(day, y, m, d);
                 const float top = Kit::kBodyTop + i * 23;
-                const int seconds = load.Busy(day);
+                const int seconds = load.Busy(day), away = load.Away(day);
                 total += seconds;
                 const auto color = day == today ? k.T().accent : k.T().text;
                 g.TextRow(Fmt(L"%s %02d", names[WeekdayOf(day)], d), day == today ? today_ : day_, Kit::kPad,
                           top, 23, color);
-                k.Seg(g, Kit::kPad + 58, top + 8, 21, Kit::Blocks(100.0 * seconds / full, 21), 5, 2, 7, k.T().accent);
-                g.TextRow(available ? Hours(seconds) : L"--", day_, kWidth - Kit::kPad, top, 23, color, HAlign::Right);
+                const int busyBlocks = Kit::Blocks(100.0 * seconds / full, 21);
+                const int awayBlocks = std::min(21 - busyBlocks, Kit::Blocks(100.0 * away / full, 21));
+                const Color awayColor = k.Dim(0.5f);
+                k.Seg(g, Kit::kPad + 58, top + 8, 21, busyBlocks, 5, 2, 7, k.T().accent, awayBlocks, &awayColor);
+                // A day spent away with nothing else in it says so instead of 0:00.
+                const bool off = available && seconds == 0 && away >= full;
+                g.TextRow(!available ? L"--" : off ? L"AWAY" : Hours(seconds), day_, kWidth - Kit::kPad, top, 23,
+                          off ? k.Dim(0.5f) : color, HAlign::Right);
             }
             k.Header(g, kWidth, L"CAL", Fmt(L"WEEK %02d", IsoWeek(now)), available ? Hours(total) : L"--");
             return;
@@ -98,11 +105,17 @@ protected:
             const float alpha = (m == month ? 1.0f : 0.26f) * (weekend ? 0.6f : 1.0f);
             g.TextRow(text, current ? today_ : day_, cellX + column / 2, cellY, pitch - 2,
                       current ? k.T().ink : k.Dim(alpha), HAlign::Center);
-            const int busy = load.Busy(day);
-            if (busy > 0) {
-                const float w = std::max(3.0f, (column - 8) * std::min(1.0f, busy / full));
-                g.FillRect(cellX + (column - w) / 2, cellY + pitch - 4, w, 2,
-                           current ? k.T().ink : WithAlpha(k.T().accent, alpha));
+            // One bar: event time first, then time away, together no wider than a full day.
+            const float span = column - 8;
+            const int busy = load.Busy(day), away = load.Away(day);
+            float busyW = busy > 0 ? std::max(3.0f, span * std::min(1.0f, busy / full)) : 0;
+            float awayW = away > 0 ? std::max(3.0f, span * std::min(1.0f, away / full)) : 0;
+            busyW = std::min(busyW, span);
+            awayW = std::min(awayW, span - busyW);
+            const float barX = cellX + (column - busyW - awayW) / 2, barY = cellY + pitch - 4;
+            if (busyW > 0) g.FillRect(barX, barY, busyW, 2, current ? k.T().ink : WithAlpha(k.T().accent, alpha));
+            if (awayW > 0) {
+                g.FillRect(barX + busyW, barY, awayW, 2, current ? WithAlpha(k.T().ink, 0.45f) : k.Dim(0.5f * alpha));
             }
         }
     }

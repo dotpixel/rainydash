@@ -44,6 +44,8 @@ enum Command {
 };
 
 const wchar_t kInstanceMutex[] = L"Local\\rainydash.single-instance";
+// Google Calendar titles its out-of-office events after the UI language.
+const wchar_t kAwayTitles[] = L"Нет на рабочем месте, Out of office";
 
 App* g_app = nullptr;
 UINT g_taskbarCreated = 0;
@@ -123,6 +125,8 @@ scale = 1.0
 week_start = monday
 ; month or week; click the calendar to switch views
 view = month
+; Comma-separated titles of out-of-office events, shown apart from the rest
+away_titles = Нет на рабочем месте, Out of office
 
 [processes]
 enabled = 1
@@ -374,6 +378,9 @@ HubSettings App::BuildSettings() const {
     s.calendarUrl = cfg_.Str(L"events", L"url");
     s.calendarRefreshS = std::clamp(cfg_.Int(L"events", L"refresh_s", 600), 60, 86400);
     s.eventCount = std::clamp(cfg_.Int(L"events", L"items", 8), 1, 30);
+    for (const std::wstring& title : Split(cfg_.Str(L"calendar", L"away_titles", kAwayTitles), L',')) {
+        if (!title.empty()) s.awayTitles.push_back(ToLower(title));
+    }
 
     s.updateCheck = cfg_.Bool(L"general", L"update_check", true);
     s.wanUrl = cfg_.Str(L"network", L"wan_url");

@@ -160,7 +160,7 @@ void DataHub::FillDemo() {
     }
     std::stable_sort(all.begin(), all.end(), [](const Occurrence& a, const Occurrence& b) { return a.start < b.start; });
     const tm local = LocalTm(now);
-    if (s_.needCalendar) calendar_ = MeetingLoad(DaysFromCivil(local.tm_year + 1900, local.tm_mon + 1, 1) - 6, all);
+    if (s_.needCalendar) calendar_ = MeetingLoad(DaysFromCivil(local.tm_year + 1900, local.tm_mon + 1, 1) - 6, all, s_.awayTitles);
     for (const Occurrence& o : all) {
         if (o.start < midnight + 86400) events_.today.push_back(o);
         if (o.end > now && (int)events_.items.size() < s_.eventCount) events_.items.push_back(o);
@@ -415,7 +415,8 @@ void DataHub::FetchThread() {
                 tm first = local;
                 first.tm_mday = 1 - 6;
                 // One extra day covers a possible autumn clock change.
-                const auto load = MeetingLoad(month - 6, feed.Upcoming(LocalMidnight(first), SIZE_MAX, 44));
+                const auto load = MeetingLoad(month - 6, feed.Upcoming(LocalMidnight(first), SIZE_MAX, 44),
+                                              s_.awayTitles);
                 loadedMonth = month;
                 std::lock_guard lock(mutex_);
                 if (calendar_ != load) {

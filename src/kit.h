@@ -50,9 +50,9 @@ public:
               float padX = 5) const;
     // Section label followed by a rule (and an optional right label); kSubHeight tall.
     void Sub(Gfx& g, float x, float y, float w, std::wstring_view label, std::wstring_view right = {}) const;
-    // `count` blocks, the first `filled` in the fill color.
+    // `count` blocks, the first `filled` in the fill color and the next `extra` in `extraFill`.
     void Seg(Gfx& g, float x, float y, int count, int filled, float blockWidth, float gap, float height,
-             const Color& fill) const;
+             const Color& fill, int extra = 0, const Color* extraFill = nullptr) const;
     // How many of `count` blocks a 0-100 value lights up (any non-zero value shows one).
     static int Blocks(double percent, int count);
     // Fixed 0–100 scale; negative samples are gaps.
