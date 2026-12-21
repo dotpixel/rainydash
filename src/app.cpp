@@ -44,8 +44,9 @@ enum Command {
 };
 
 const wchar_t kInstanceMutex[] = L"Local\\rainydash.single-instance";
-// Google Calendar titles its out-of-office events after the UI language.
-const wchar_t kAwayTitles[] = L"Нет на рабочем месте, Out of office";
+// Google Calendar titles its out-of-office events after the UI language, but the
+// iCal feed has no event type, so other absences need a tag in the title.
+const wchar_t kAwayTitles[] = L"Нет на рабочем месте, Out of office, (вне)";
 
 App* g_app = nullptr;
 UINT g_taskbarCreated = 0;
@@ -125,8 +126,9 @@ scale = 1.0
 week_start = monday
 ; month or week; click the calendar to switch views
 view = month
-; Comma-separated titles of out-of-office events, shown apart from the rest
-away_titles = Нет на рабочем месте, Out of office
+; Out-of-office events, shown apart from the rest: comma-separated parts of titles
+; (any case). Put the tag (вне) into the title of any other absence.
+away_titles = Нет на рабочем месте, Out of office, (вне)
 
 [processes]
 enabled = 1

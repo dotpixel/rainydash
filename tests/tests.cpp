@@ -78,13 +78,13 @@ void TestMeetingLoad() {
     // Time away is kept apart from events and counts all-day entries too.
     const auto away = MeetingLoad(day,
                                   {
-                                      {L"Нет на рабочем месте", local(31, 0), local(32, 0)},
+                                      {L"Нет на рабочем месте (Отпуск)", local(31, 0), local(32, 0)},
                                       {L"Sync", local(31, 10), local(31, 11)},
                                       {L"OUT OF OFFICE", local(32, 0), local(33, 0), true},
                                       {L"Doctor", local(33, 15), local(33, 17)},
-                                      {L"Out of office", local(33, 16), local(33, 18)},
+                                      {L"Ирина. Шахматы 18:00 (ВНЕ)", local(33, 16), local(33, 18)},
                                   },
-                                  {L"нет на рабочем месте", L"out of office"});
+                                  {L"нет на рабочем месте", L"out of office", L"(вне)"});
     CHECK(away.Busy(day) == 3600 && away.Away(day) == 24 * 3600);
     CHECK(away.Busy(day + 1) == 0 && away.Away(day + 1) == 24 * 3600);
     CHECK(away.Busy(day + 2) == 2 * 3600 && away.Away(day + 2) == 2 * 3600);

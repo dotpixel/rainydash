@@ -64,7 +64,7 @@ struct HubSettings {
     std::wstring calendarUrl;
     int calendarRefreshS = 600;
     int eventCount = 8;
-    std::vector<std::wstring> awayTitles;  // lower case: events that mean "out of office"
+    std::vector<std::wstring> awayTitles;  // lower case: title parts that mean "out of office"
 
     std::wstring pingTarget;
     struct Service {

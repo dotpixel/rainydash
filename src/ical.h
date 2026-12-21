@@ -31,7 +31,7 @@ private:
 };
 
 // Input is ordered by start, as returned by Upcoming. Split at local midnights.
-// Events whose title is one of `awayTitles` (lower case) count as time away,
+// Events whose title contains one of `awayTitles` (lower case) count as time away,
 // all-day ones included; the rest count as events unless they are all-day.
 CalendarLoad MeetingLoad(int64_t firstDay, const std::vector<Occurrence>& events,
                          const std::vector<std::wstring>& awayTitles = {});

@@ -704,7 +704,8 @@ CalendarLoad MeetingLoad(int64_t firstDay, const std::vector<Occurrence>& events
     if (!awayTitles.empty()) {
         for (size_t i = 0; i < events.size(); ++i) {
             const std::wstring title = ToLower(events[i].title);
-            away[i] = std::find(awayTitles.begin(), awayTitles.end(), title) != awayTitles.end();
+            away[i] = std::any_of(awayTitles.begin(), awayTitles.end(),
+                                  [&](const std::wstring& part) { return title.find(part) != std::wstring::npos; });
         }
     }
     auto isAway = [&](const Occurrence& o) { return away[(size_t)(&o - events.data())] != 0; };

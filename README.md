@@ -100,9 +100,10 @@ the install portable.
   With `[events]` enabled, Calendar uses the same feed, independently of the agenda row
   limit. Bars show time in timed events (full at 8 hours); overlaps count once, all-day
   events don't count. Out-of-office time is shown in grey after the events and is left out
-  of the hours; such events are recognized by title, `[calendar] away_titles` (comma-separated,
-  default `Нет на рабочем месте, Out of office`, Google's names for them). Set
-  `[calendar] view = week` to start in week view.
+  of the hours. The feed has no event types, so such events are recognized by title:
+  `[calendar] away_titles` lists parts of titles, comma-separated and in any case. The default
+  `Нет на рабочем месте, Out of office, (вне)` covers Google's own titles for them; put the tag
+  `(вне)` into the title of any other absence. Set `[calendar] view = week` to start in week view.
 - **Processes.** `×N` counts all running instances with the same name. In `[processes]`,
   `count = 5` sets the number of rows in each CPU and MEM list (1–20). `gpu_count = 3`
   sets the GPU rows (0 to `count`; 0 hides GPU). Idle processes stay eligible even at 0.0%.
